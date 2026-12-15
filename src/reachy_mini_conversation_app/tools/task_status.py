@@ -5,6 +5,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Dict
 
 from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer, TimerScheduler
+from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, Delegation
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.tools.tool_constants import ToolState, SystemTool
 
@@ -56,6 +57,22 @@ def _describe_timer(timer: Timer, timers: TimerScheduler) -> Dict[str, Any]:
     return info
 
 
+def _describe_delegation(delegation: Delegation) -> Dict[str, Any]:
+    """Summarize one request handed to the decision backend in the shape of a background task."""
+    info: Dict[str, Any] = {
+        "tool_id": delegation.task_id,
+        "name": DELEGATE_TOOL_NAME,
+        "status": "running" if delegation.state == "running" else delegation.outcome,
+        "arguments": {"task": delegation.text},
+        "elapsed_seconds": round(time.time() - delegation.created_at, 1),
+    }
+    if delegation.speakable:
+        info["result"] = delegation.speakable
+    if delegation.error:
+        info["error"] = delegation.error
+    return info
+
+
 class TaskStatus(Tool):
     """Check status of background tool tasks."""
 
@@ -92,6 +109,9 @@ class TaskStatus(Tool):
             timer = timers.get(tool_id) if timers is not None else None
             if timers is not None and timer is not None:
                 return _describe_timer(timer, timers)
+            delegation = deps.delegation.get(tool_id) if deps.delegation is not None else None
+            if delegation is not None:
+                return _describe_delegation(delegation)
             tool = tool_manager.get_tool(tool_id)
             if not tool:
                 return {"error": f"Tool {tool_id} not found."}
@@ -107,6 +127,9 @@ class TaskStatus(Tool):
         if timers is not None:
             for timer in timers.recent():
                 (running if timer.state == "scheduled" else finished).append(_describe_timer(timer, timers))
+        if deps.delegation is not None:
+            for delegation in deps.delegation.recent():
+                (running if delegation.state == "running" else finished).append(_describe_delegation(delegation))
         if not running and not finished:
             return {
                 "status": "idle",

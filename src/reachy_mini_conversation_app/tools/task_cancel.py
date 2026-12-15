@@ -64,6 +64,22 @@ class TaskCancel(Tool):
                     "tool_name": "set_timer",
                 }
 
+        delegation = deps.delegation.get(tool_id) if deps.delegation is not None else None
+        if deps.delegation is not None and delegation is not None:
+            if await deps.delegation.cancel(tool_id) is None:
+                status = delegation.outcome or delegation.state
+                return {
+                    "status": status,
+                    "message": f"Request {tool_id} is not running (status: {status}).",
+                    "tool_id": tool_id,
+                }
+            return {
+                "status": "cancelled",
+                "message": f"Request '{delegation.text}' has been cancelled.",
+                "tool_id": tool_id,
+                "tool_name": "delegate",
+            }
+
         tool = tool_manager.get_tool(tool_id)
 
         if not tool:

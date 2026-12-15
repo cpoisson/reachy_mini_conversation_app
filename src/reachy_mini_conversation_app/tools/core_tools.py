@@ -14,8 +14,9 @@ from contextvars import ContextVar
 from dataclasses import field, dataclass
 
 from reachy_mini import ReachyMini
-from reachy_mini_conversation_app.config import config, list_tool_module_names
+from reachy_mini_conversation_app.config import config, delegation_enabled, list_tool_module_names
 from reachy_mini_conversation_app.timers import TimerScheduler
+from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, DelegationClient
 from reachy_mini_conversation_app.mcp_client import McpClientError, McpToolTimeoutError, McpToolInvocationError
 from reachy_mini_conversation_app.tool_spaces import (
     build_remote_client,
@@ -71,6 +72,8 @@ class ToolDependencies:
     recently_written_codes: "set[str]" = field(default_factory=set)  # written but not yet welcomed
     # App-level timers, kept across backend restarts; set when the announcement dispatcher is on.
     timers: TimerScheduler | None = None
+    # Decision backend client; set when DECISION_BACKEND_URL is set and the announcement dispatcher is on.
+    delegation: DelegationClient | None = None
 
 
 class ToolSpec(TypedDict):
@@ -123,7 +126,7 @@ class Tool(abc.ABC):
 
 
 ALL_TOOLS: Dict[str, Tool] = {}
-_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None, bool] | None = None
+_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None, bool, bool] | None = None
 _TOOLS_INSTANCE_PATH: str | Path | None = None
 _LOADED_TOOL_CLASS_CACHE: Dict[tuple[str, str], List[type[Tool]]] = {}
 _REMOTE_TOOL_RETRY_DELAY_S = 0.25
@@ -352,7 +355,7 @@ def _build_tool_registry(
 
 def _tool_registry_signature(
     instance_path: str | Path | None,
-) -> tuple[str, str, str | None, bool, str | None, bool]:
+) -> tuple[str, str, str | None, bool, str | None, bool, bool]:
     """Return the runtime inputs that determine the active tool registry."""
     return (
         config.REACHY_MINI_CUSTOM_PROFILE or "default",
@@ -361,6 +364,7 @@ def _tool_registry_signature(
         bool(config.AUTOLOAD_EXTERNAL_TOOLS),
         _normalize_signature_path(instance_path),
         _ACCESSORY_PERSONALITY_TOOL_AVAILABLE,
+        delegation_enabled(),
     )
 
 
@@ -386,6 +390,12 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
     elif ACCESSORY_PERSONALITY_TOOL_NAME in tool_names:
         # No reader: the tool cannot run, so never offer it even if a profile lists it.
         tool_names.remove(ACCESSORY_PERSONALITY_TOOL_NAME)
+
+    # Offered to every profile while a decision backend is configured: it takes what no other tool does.
+    if delegation_enabled() and DELEGATE_TOOL_NAME not in tool_names:
+        tool_names.append(DELEGATE_TOOL_NAME)
+    elif not delegation_enabled() and DELEGATE_TOOL_NAME in tool_names:
+        tool_names.remove(DELEGATE_TOOL_NAME)
 
     if config.AUTOLOAD_EXTERNAL_TOOLS:
         discovered_external_tools = list_tool_module_names(config.TOOLS_DIRECTORY)

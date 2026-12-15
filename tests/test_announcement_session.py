@@ -14,6 +14,7 @@ from collections.abc import Callable, AsyncIterator
 import numpy as np
 import pytest
 
+from tests.fake_decision_backend import FakeDecisionBackend
 import reachy_mini_conversation_app.console as console_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 from reachy_mini_conversation_app.tools import core_tools
@@ -21,6 +22,8 @@ from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.events import Event, EventBus, JsonlTrace
 from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.console import LocalStream
+from reachy_mini_conversation_app.delegation import UNREACHABLE, DelegationClient
+from reachy_mini_conversation_app.tools.delegate import Delegate
 from reachy_mini_conversation_app.tools.set_timer import SetTimer
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
@@ -404,10 +407,12 @@ class SlowTool(Tool):
 
 
 class App:
-    """What outlives a backend restart: the event bus, its JSONL trace and the timer store."""
+    """What outlives a backend restart: the event bus, its JSONL trace, the timer store and the delegate client."""
 
-    def __init__(self, path: Path, clock: Callable[[], float] = time.time) -> None:
-        """Open the trace and the timer database under ``path``."""
+    def __init__(
+        self, path: Path, clock: Callable[[], float] = time.time, backend: FakeDecisionBackend | None = None
+    ) -> None:
+        """Open the trace and the timer database under ``path``, and a delegate client when given a backend."""
         self.bus = EventBus()
         self.events: list[Event] = []
         self.bus.subscribe(self.events.append)
@@ -415,10 +420,22 @@ class App:
         self.trace = JsonlTrace(self.trace_path)
         self.bus.subscribe(self.trace)
         self.timers = TimerScheduler(path / "timers.sqlite3", self.bus, clock=clock)
+        self.delegation: DelegationClient | None = None
+        if backend is not None:
+            self.delegation = DelegationClient(
+                path / "timers.sqlite3",
+                self.bus,
+                "http://backend.test",
+                backend.token,
+                transport=backend.transport,
+                retry_delays_s=(0.0, 0.01),
+            )
 
     def handler(self) -> HuggingFaceRealtimeHandler:
         """Build a handler on the app's bus, as the console does on every backend restart."""
-        deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=self.timers)
+        deps = ToolDependencies(
+            reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=self.timers, delegation=self.delegation
+        )
         return HuggingFaceRealtimeHandler(deps, events=self.bus)
 
     def traced(self) -> list[dict[str, Any]]:
@@ -680,3 +697,165 @@ async def test_app_stop_traces_the_session_close_and_tool_cancels_as_shutdown(
     assert sessions == [{"state": "open"}, {"state": "closed", "reason": "shutdown"}]
     cancelled = [(e["correlation_id"], e["payload"]["reason"]) for e in trace if e["kind"] == "task.cancelled"]
     assert cancelled == [("call-1", "shutdown")]
+
+
+@pytest.fixture
+def backend() -> FakeDecisionBackend:
+    """Provide a decision backend knowing no task."""
+    return FakeDecisionBackend()
+
+
+@pytest.fixture
+def delegating_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: FakeDecisionBackend) -> App:
+    """Provide the app with a delegate client on the fake decision backend, and the delegate tool registered."""
+    _configure(monkeypatch)
+    tools: dict[str, Tool] = {"delegate": Delegate()}
+    monkeypatch.setattr(core_tools, "get_tools", lambda: tools)
+    return App(tmp_path, backend=backend)
+
+
+def _announcement_texts(server: ScriptedServer) -> list[str]:
+    return [create["response"]["input"][0]["content"][0]["text"] for create in _announcement_creates(server)]
+
+
+def _close_app(app: App) -> None:
+    assert app.delegation is not None
+    app.delegation.close()
+    app.timers.close()
+
+
+@pytest.mark.asyncio
+async def test_delegated_answer_is_announced_once(delegating_app: App, backend: FakeDecisionBackend) -> None:
+    """The backend's answer is spoken once; the call's trace is requested, accepted, routed, done."""
+    app = delegating_app
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "delegate", "call-1", task="What is the capital of Australia?")
+    await _until(lambda: "call-1" in backend.tasks)
+    backend.emit("call-1", "routed", backend="stub", target="echo", reason="test")
+    backend.emit("call-1", "done", result={"speakable": "It is Canberra.", "details": None})
+    await _play_announcement(server, app.events)
+    await asyncio.sleep(0.2)
+    server.close()
+    await session
+
+    texts = _announcement_texts(server)
+    assert len(texts) == 1 and "It is Canberra." in texts[0]
+    assert app.announced() == ["announce.queued", "announce.sent", "announce.heard"]
+    assert app.delegation is not None and app.delegation.unannounced() == []
+    trace = app.traced()
+    assert [
+        e["kind"] for e in trace if e["correlation_id"] == "call-1" and e["kind"].startswith(("tool.", "task."))
+    ] == ["tool.requested", "tool.accepted", "task.routed", "task.done"]
+    _close_app(app)
+
+
+@pytest.mark.asyncio
+async def test_answer_arriving_after_the_user_changed_subject_waits_for_the_next_gap(
+    delegating_app: App, backend: FakeDecisionBackend
+) -> None:
+    """The user talks about something else when the answer comes: it is spoken after their reply, not over it."""
+    app = delegating_app
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "delegate", "call-1", task="What is the capital of Australia?")
+    await _until(lambda: "call-1" in backend.tasks)
+    server.user_turn_starts()
+    server.user_turn_ends("anyway, tell me a joke")
+    backend.emit("call-1", "done", result={"speakable": "It is Canberra.", "details": None})
+    await _until(lambda: "announce.queued" in app.announced())
+    await asyncio.sleep(0.3)
+    assert server.creates == []
+
+    server.start_response()  # the reply to the joke
+    server.finish_response()
+    await _play_announcement(server, app.events)
+    server.close()
+    await session
+
+    assert len(_announcement_creates(server)) == 1
+    assert app.announced() == ["announce.queued", "announce.sent", "announce.heard"]
+    _close_app(app)
+
+
+@pytest.mark.asyncio
+async def test_corrected_request_announces_only_the_new_answer(
+    delegating_app: App, backend: FakeDecisionBackend
+) -> None:
+    """replaces: the first request ends superseded and is deleted, only the corrected one is announced."""
+    app = delegating_app
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "delegate", "call-1", task="Weather in Paris tomorrow")
+    await _until(lambda: "call-1" in backend.tasks)
+    _call_tool(server, "delegate", "call-2", task="Weather in Lyon tomorrow", replaces="call-1")
+    await _until(lambda: "call-2" in backend.tasks)
+    backend.emit("call-2", "done", result={"speakable": "Sunny in Lyon.", "details": None})
+    await _play_announcement(server, app.events)
+    server.close()
+    await session
+
+    assert backend.deletes == ["call-1"]
+    assert [e.correlation_id for e in app.events if e.kind == "announce.queued"] == ["call-2"]
+    trace = app.traced()
+    assert _terminal_kinds(trace, "call-1") == ["task.superseded"]
+    assert _terminal_kinds(trace, "call-2") == ["task.done"]
+    _close_app(app)
+
+
+@pytest.mark.parametrize("cause", ["failed", "unreachable"])
+@pytest.mark.asyncio
+async def test_failed_request_is_announced_in_one_sentence(
+    delegating_app: App, backend: FakeDecisionBackend, cause: str
+) -> None:
+    """A failure without a spoken note, or a backend that cannot be reached, is announced in one sentence, once."""
+    app = delegating_app
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    backend.down = cause == "unreachable"
+    _call_tool(server, "delegate", "call-1", task="Book a table for two")
+    if cause == "failed":
+        await _until(lambda: "call-1" in backend.tasks)
+        backend.emit("call-1", "failed", error="no booking tool", speakable=None)
+    await _play_announcement(server, app.events)
+    server.close()
+    await session
+
+    texts = _announcement_texts(server)
+    assert len(texts) == 1 and "Tell the user in one sentence." in texts[0]
+    assert ("no booking tool" if cause == "failed" else UNREACHABLE) in texts[0]
+    assert _terminal_kinds(app.traced(), "call-1") == ["task.failed"]
+    _close_app(app)
+
+
+@pytest.mark.asyncio
+async def test_answer_arriving_during_a_backend_restart_is_announced_by_the_next_handler(
+    delegating_app: App, backend: FakeDecisionBackend
+) -> None:
+    """The request outlives the handler: an answer arriving while none listens is spoken in the next session."""
+    app = delegating_app
+    first_handler = app.handler()
+    first = ScriptedServer()
+    session = await _start(first_handler, first)
+    _call_tool(first, "delegate", "call-1", task="What is the capital of Australia?")
+    await _until(lambda: "call-1" in backend.tasks)
+    await first_handler.shutdown("language_changed")
+    await session
+    backend.emit("call-1", "done", result={"speakable": "It is Canberra.", "details": None})
+    assert app.delegation is not None
+    await _until(lambda: app.delegation is not None and app.delegation.unannounced() != [])
+
+    second = ScriptedServer()
+    session = await _start(app.handler(), second)
+    await _play_announcement(second, app.events)
+    second.close()
+    await session
+
+    assert _announcement_creates(first) == [] and len(_announcement_creates(second)) == 1
+    assert app.delegation.unannounced() == []
+    assert _terminal_kinds(app.traced(), "call-1") == ["task.done"]
+    _close_app(app)

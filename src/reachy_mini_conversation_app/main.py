@@ -24,6 +24,7 @@ from reachy_mini_conversation_app.utils import (
 from reachy_mini_conversation_app.config import resolve_instance_path
 from reachy_mini_conversation_app.events import EventBus, JsonlTrace
 from reachy_mini_conversation_app.timers import TimerScheduler
+from reachy_mini_conversation_app.delegation import DelegationClient
 
 
 if TYPE_CHECKING:
@@ -204,6 +205,7 @@ def run(
     if event_trace is not None:
         events.subscribe(event_trace)
     timers: TimerScheduler | None = None
+    delegation: DelegationClient | None = None
     if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
         timers_path = Path(instance_path) / "timers.sqlite3" if instance_path is not None else ":memory:"
         try:
@@ -213,6 +215,12 @@ def run(
             timers_path = ":memory:"
             timers = TimerScheduler(timers_path, events)
         logger.info("Timers kept in %s", timers_path)
+        if config.DECISION_BACKEND_URL:
+            # Pending requests share the timers' file, so an app restart re-attaches to them.
+            delegation = DelegationClient(
+                timers_path, events, config.DECISION_BACKEND_URL, config.DECISION_BACKEND_TOKEN
+            )
+            logger.info("Delegating to the decision backend at %s", config.DECISION_BACKEND_URL)
 
     deps = ToolDependencies(
         reachy_mini=robot,
@@ -221,6 +229,7 @@ def run(
         # --no-camera is a hard off; otherwise the persisted vision.* switch decides.
         camera_enabled=not args.no_camera and config.CAMERA_ENABLED,
         timers=timers,
+        delegation=delegation,
     )
 
     def build_handler() -> ConversationHandler:
@@ -416,6 +425,8 @@ def run(
 
         if timers is not None:
             timers.close()
+        if delegation is not None:
+            delegation.close()
         if event_trace is not None:
             event_trace.close()
 

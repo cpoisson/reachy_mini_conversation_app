@@ -57,6 +57,8 @@ from reachy_mini_conversation_app.gestures import (
     fetch_optimized_model_in_background,
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
+from reachy_mini_conversation_app.delegation import SOURCE as DELEGATE_SOURCE
+from reachy_mini_conversation_app.delegation import Delegation
 from reachy_mini_conversation_app.dispatcher import InjectMode, InjectOutcome, AnnouncementDispatcher
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
@@ -159,6 +161,16 @@ def _timer_announcement_text(timer: Timer, late_s: float) -> str:
     return f"{text} It rang {ago} ago: say so."
 
 
+def _delegation_announcement_text(delegation: Delegation) -> str:
+    """Tell the model what came of a request it delegated, for it to say in one to three sentences."""
+    if delegation.outcome == "done" and delegation.speakable:
+        return f"The answer to the request {delegation.text!r} arrived: {delegation.speakable} Tell the user."
+    if delegation.speakable:
+        return f"The request {delegation.text!r} failed: {delegation.speakable} Tell the user."
+    error = delegation.error or "no answer"
+    return f"The request {delegation.text!r} failed ({error}). Tell the user in one sentence."
+
+
 def _native_rate_audio_pcm() -> HFNativeRateAudioPCM:
     """Return the Hugging Face native-rate PCM config."""
     return {"type": "audio/pcm", "rate": None}
@@ -257,6 +269,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # Off: a finished long-running tool is announced as soon as the current response is done.
         self.dispatcher: AnnouncementDispatcher | None = None
         self._unsubscribe_timers: Callable[[], None] | None = None
+        self._unsubscribe_delegation: Callable[[], None] | None = None
         if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
             self.dispatcher = AnnouncementDispatcher(
                 self.events,
@@ -270,6 +283,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 # Rang while no handler could announce them: during a backend restart, or before an app restart.
                 for timer in deps.timers.unannounced():
                     self._announce_timer(timer)
+            if deps.delegation is not None:
+                self._unsubscribe_delegation = self.events.subscribe(
+                    self._on_delegation_finished, {"task.done", "task.failed"}
+                )
+                for delegation in deps.delegation.unannounced():
+                    self._announce_delegation(delegation)
         # Why the current session ends: restart, shutdown, or connection_lost when nobody asked.
         self._session_close_reason: str | None = None
         self._session_close_cause: str | None = None
@@ -1093,6 +1112,24 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": json.dumps(timer.result())}))
 
+    def _on_delegation_finished(self, event: Event) -> None:
+        delegations = self.deps.delegation
+        if event.source != DELEGATE_SOURCE or delegations is None or event.correlation_id is None:
+            return
+        delegation = delegations.get(event.correlation_id)
+        if delegation is not None:
+            self._announce_delegation(delegation)
+
+    def _announce_delegation(self, delegation: Delegation) -> None:
+        """Queue what came of a delegated request, under its call id."""
+        if self.dispatcher is None:
+            return
+        self.dispatcher.enqueue(
+            _delegation_announcement_text(delegation), correlation_id=delegation.task_id, task_id=delegation.task_id
+        )
+        outcome = {"outcome": delegation.outcome, "speakable": delegation.speakable, "error": delegation.error}
+        self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": json.dumps(outcome)}))
+
     def _resolve_announce(self, outcome: InjectOutcome) -> None:
         if self._announce_outcome is not None and not self._announce_outcome.done():
             self._announce_outcome.set_result(outcome)
@@ -1518,6 +1555,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.events.bind_loop(asyncio.get_running_loop())
                 if self.deps.timers is not None:
                     self.deps.timers.start()
+                if self.deps.delegation is not None:
+                    self.deps.delegation.start()
                 # Start the background tool manager
                 self.tool_manager.start_up(tool_callbacks=[self._handle_tool_result])
 
@@ -1671,6 +1710,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
+                        if self.deps.delegation is not None:
+                            self.deps.delegation.note_turn("user", transcript)
                         self._turn_had_reaction = False
                         self._play_gesture(transcript, "react")
 
@@ -1694,6 +1735,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             AdditionalOutputs({"role": "assistant", "content": event.transcript})
                         )
                         self._emit_transcript("assistant", event.transcript or "", True)
+                        if self.deps.delegation is not None:
+                            self.deps.delegation.note_turn("assistant", event.transcript or "")
 
                     # Handle audio delta
                     if event.type == "response.output_audio.delta":
@@ -1963,12 +2006,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # Unblock the response sender worker so it can exit
         self._response_done_event.set()
 
-        # The bus outlives this handler: stop reacting to it first. Unheard timer announcements go to the next one.
+        # The bus outlives this handler: stop reacting to it first. Unheard timers and results go to the next one.
         if self.dispatcher is not None:
             self.dispatcher.close(reason)
         if self._unsubscribe_timers is not None:
             self._unsubscribe_timers()
             self._unsubscribe_timers = None
+        if self._unsubscribe_delegation is not None:
+            self._unsubscribe_delegation()
+            self._unsubscribe_delegation = None
         # Stop background tool manager tasks (listener + cleanup)
         await self.tool_manager.shutdown(reason)
 

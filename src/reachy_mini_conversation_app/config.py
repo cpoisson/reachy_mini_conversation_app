@@ -408,6 +408,8 @@ class Config:
     ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative("ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S)
     TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
+    DECISION_BACKEND_URL = os.getenv("DECISION_BACKEND_URL") or None
+    DECISION_BACKEND_TOKEN = os.getenv("DECISION_BACKEND_TOKEN") or None
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
 
     logger.debug(
@@ -508,6 +510,11 @@ class Config:
 config = Config()
 
 
+def delegation_enabled() -> bool:
+    """Whether the delegate tool is offered: a decision backend is configured and the dispatcher announces."""
+    return bool(config.DECISION_BACKEND_URL) and config.ANNOUNCEMENT_DISPATCHER_ENABLED
+
+
 def refresh_runtime_config_from_env() -> None:
     """Refresh mutable runtime config fields from the current environment."""
     _warn_on_obsolete_backend_env()
@@ -537,6 +544,8 @@ def refresh_runtime_config_from_env() -> None:
     )
     config.TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     config.EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
+    config.DECISION_BACKEND_URL = os.getenv("DECISION_BACKEND_URL") or None
+    config.DECISION_BACKEND_TOKEN = os.getenv("DECISION_BACKEND_TOKEN") or None
 
 
 # Files the app writes into its instance directory, migrated once when the

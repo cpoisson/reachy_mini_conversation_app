@@ -34,7 +34,7 @@ _KEEP_FINISHED_S = 3600  # finished timers stay visible to task_status for an ho
 _MAX_SLEEP_S = 30.0  # recheck at least this often, which also notices wall-clock jumps
 _WALL_JUMP_S = 1.0  # a change of the wall-minus-monotonic offset larger than this is a clock jump
 # Drops after which nobody will announce the timer; others (restart, shutdown) leave it for the next handler.
-_FINAL_DROP_REASONS = {"stale", "expired", "retries_exhausted"}
+FINAL_DROP_REASONS = {"stale", "expired", "retries_exhausted"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS timers (
@@ -265,7 +265,7 @@ class TimerScheduler:
     def _on_announcement(self, event: Event) -> None:
         if event.correlation_id is None:
             return
-        if event.kind == "announce.dropped" and event.payload.get("reason") not in _FINAL_DROP_REASONS:
+        if event.kind == "announce.dropped" and event.payload.get("reason") not in FINAL_DROP_REASONS:
             return
         row = self._db.execute(
             "SELECT * FROM timers WHERE state = 'fired' AND (call_id = ? OR id = ?)",
