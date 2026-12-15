@@ -183,6 +183,7 @@ DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS = 600
 DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S = 10.0
 # A timer that rang while the robot could not speak (backend or app restart) is announced late, saying how late,
 # up to this long after its due time; later it is dropped as stale. Also bounds how long an announcement can wait.
+# 0 means never stale.
 DEFAULT_TIMER_STALE_AFTER_S = 600.0
 
 

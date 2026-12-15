@@ -36,8 +36,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# The id of the tool call being run, set by the background tool manager for the call's task.
-TOOL_CALL_ID: ContextVar[str | None] = ContextVar("tool_call_id", default=None)
+@dataclass
+class ToolCall:
+    """The tool call being run, set by the background tool manager for the call's task."""
+
+    id: str
+    # Set by a tool that hands its task to another component (the timer scheduler), which then publishes
+    # the task's terminal event under the call id: the manager publishes no task.done for the call.
+    handed_off: bool = False
+
+
+CURRENT_TOOL_CALL: ContextVar[ToolCall | None] = ContextVar("current_tool_call", default=None)
 
 
 class MissingToolFileError(FileNotFoundError):
@@ -94,8 +103,8 @@ class Tool(abc.ABC):
     description: str
     parameters_schema: Dict[str, Any]
 
-    def spec(self) -> ToolSpec:
-        """Return the function spec for LLM consumption."""
+    def spec(self, deps: ToolDependencies | None = None) -> ToolSpec:
+        """Return the function spec for LLM consumption; ``deps`` lets a tool adapt it to the running app."""
         return {
             "type": "function",
             "name": self.name,
@@ -516,12 +525,12 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
             logger.info("tool registered: %s - %s", tool_name, tool.description)
 
 
-def get_tool_specs(exclusion_list: list[str] | None = None) -> list[ToolSpec]:
-    """Get tool specs, optionally excluding some tools."""
+def get_tool_specs(exclusion_list: list[str] | None = None, deps: ToolDependencies | None = None) -> list[ToolSpec]:
+    """Get tool specs for the app running with ``deps``, optionally excluding some tools."""
     initialize_tools()
     exclusion_list = exclusion_list or []
     with _TOOLS_LOCK:
-        return [tool.spec() for tool in ALL_TOOLS.values() if tool.name not in exclusion_list]
+        return [tool.spec(deps) for tool in ALL_TOOLS.values() if tool.name not in exclusion_list]
 
 
 def get_tools() -> dict[str, Tool]:

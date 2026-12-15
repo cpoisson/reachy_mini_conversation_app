@@ -104,8 +104,9 @@ _PLAYBACK_WATCH_INTERVAL_S: Final[float] = 0.05
 _RESPONSE_STATES: Final[dict[str | None, str]] = {"cancelled": "cancelled", "failed": "failed", "incomplete": "failed"}
 # A microphone frame that cannot be sent for this long means a dead link.
 AUDIO_SEND_TIMEOUT_S: Final[float] = 5.0
-# A timer announced this long after its due time says it is late: it rang while the robot could not speak.
-_TIMER_LATE_S: Final[float] = 5.0
+# A timer announced this long after its due time says how late it is (rang during a restart, or held by
+# a long conversation); below it, the announcement is on time.
+_TIMER_LATE_S: Final[float] = 10.0
 # The gesture model loads this long after the first reply has finished playing, checked at this interval.
 _GESTURE_LOAD_MARGIN_S: Final[float] = 0.5
 _GESTURE_LOAD_POLL_S: Final[float] = 0.25
@@ -155,7 +156,7 @@ def _timer_announcement_text(timer: Timer, late_s: float) -> str:
     if late_s < _TIMER_LATE_S:
         return text
     ago = f"{round(late_s)} s" if late_s < 120 else f"{round(late_s / 60)} min"
-    return f"{text} It rang {ago} ago, while the robot could not speak: say so."
+    return f"{text} It rang {ago} ago: say so."
 
 
 def _native_rate_audio_pcm() -> HFNativeRateAudioPCM:
@@ -682,7 +683,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Push the current tool list to the live session, if there is one."""
         if self.connection is None:
             return False
-        tool_specs = get_tool_specs()
+        tool_specs = get_tool_specs(deps=self.deps)
         await self.connection.session.update(
             session=RealtimeSessionCreateRequestParam(
                 type="realtime",
@@ -1078,15 +1079,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     def _announce_timer(self, timer: Timer) -> None:
         """Queue a timer's announcement; past ``TIMER_STALE_AFTER_S`` after its due time it is dropped as stale."""
-        if self.dispatcher is None:
+        timers = self.deps.timers
+        if self.dispatcher is None or timers is None:
             return
-        late_s = time.time() - timer.due_at
+        late_s = timers.seconds_past_due(timer)
+        stale_after_s = config.TIMER_STALE_AFTER_S
         self.dispatcher.enqueue(
             _timer_announcement_text(timer, late_s),
             correlation_id=timer.correlation_id,
             task_id=timer.id,
-            expires_at=self.events.clock() + config.TIMER_STALE_AFTER_S - late_s,
+            expires_at=self.events.clock() + stale_after_s - late_s if stale_after_s > 0 else None,
+            render=lambda: _timer_announcement_text(timer, timers.seconds_past_due(timer)),
         )
+        self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": json.dumps(timer.result())}))
 
     def _resolve_announce(self, outcome: InjectOutcome) -> None:
         if self._announce_outcome is not None and not self._announce_outcome.done():
@@ -1461,7 +1466,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def _run_realtime_session(self) -> None:
         """Establish and manage a single realtime session."""
-        tool_specs = get_tool_specs()
+        tool_specs = get_tool_specs(deps=self.deps)
         logger.info(
             "Tools to be used in conversation: %s",
             [tool["name"] for tool in tool_specs],
@@ -1821,6 +1826,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             await self.output_queue.put(
                                 AdditionalOutputs({"role": "assistant", "content": f"[error] {msg}"})
                             )
+            except asyncio.CancelledError:
+                # The app is stopping (LocalStream.close cancels this task); a restart closes the connection instead.
+                if self._session_close_reason is None:
+                    self._session_close_reason = "shutdown"
+                raise
             finally:
                 self.connection = None
                 self._reset_listening()
@@ -1945,21 +1955,22 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Shut down the handler; ``restart_cause`` says why when a new handler replaces it."""
         reason = "shutdown" if restart_cause is None else "restart"
         self._session_restart_requested = False
-        self._session_close_reason = reason
-        self._session_close_cause = restart_cause
+        if self._session_close_reason != reason:  # a second shutdown for the same restart keeps the first cause
+            self._session_close_reason = reason
+            self._session_close_cause = restart_cause
         self._reset_listening()
         self._local_vad = None
         # Unblock the response sender worker so it can exit
         self._response_done_event.set()
 
-        # Stop background tool manager tasks (listener + cleanup)
-        await self.tool_manager.shutdown(reason)
-        # The bus outlives this handler: stop reacting to it. Unheard timer announcements go to the next one.
+        # The bus outlives this handler: stop reacting to it first. Unheard timer announcements go to the next one.
         if self.dispatcher is not None:
             self.dispatcher.close(reason)
         if self._unsubscribe_timers is not None:
             self._unsubscribe_timers()
             self._unsubscribe_timers = None
+        # Stop background tool manager tasks (listener + cleanup)
+        await self.tool_manager.shutdown(reason)
 
         await self._cancel_partial_transcript_task()
 

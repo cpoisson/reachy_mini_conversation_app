@@ -5,6 +5,7 @@ import sys
 import time
 import asyncio
 import logging
+import sqlite3
 import argparse
 import threading
 from typing import TYPE_CHECKING, Any, Optional
@@ -205,7 +206,12 @@ def run(
     timers: TimerScheduler | None = None
     if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
         timers_path = Path(instance_path) / "timers.sqlite3" if instance_path is not None else ":memory:"
-        timers = TimerScheduler(timers_path, events)
+        try:
+            timers = TimerScheduler(timers_path, events)
+        except sqlite3.Error as e:
+            logger.warning("Timer database %s unusable (%s); timers will not survive an app restart", timers_path, e)
+            timers_path = ":memory:"
+            timers = TimerScheduler(timers_path, events)
         logger.info("Timers kept in %s", timers_path)
 
     deps = ToolDependencies(

@@ -56,6 +56,7 @@ class Announcement:
 
     text: str
     correlation_id: str | None = None  # the tool call's id
+    render: Callable[[], str] | None = None  # rebuilds ``text`` just before it is sent
     task_id: str | None = None
     mode: InjectMode = "speak"
     priority: Priority = "normal"
@@ -136,16 +137,19 @@ class AnnouncementDispatcher:
         mode: InjectMode = "speak",
         priority: Priority = "normal",
         expires_at: float | None = None,
+        render: Callable[[], str] | None = None,
     ) -> Announcement:
         """Queue ``text``; it is sent by the next :meth:`pump` that finds the conversation quiet.
 
-        An item already past ``expires_at`` is dropped at once as ``stale``.
+        ``render``, if given, rebuilds the text at each send (a timer says how late it is then). An item
+        already past ``expires_at`` is dropped at once as ``stale``.
         """
         if task_id is None:
             task_id = next((task for task, call in self._task_ids.items() if call == correlation_id), None)
         item = Announcement(
             text=text,
             correlation_id=correlation_id,
+            render=render,
             task_id=task_id,
             mode=mode,
             priority=priority,
@@ -164,7 +168,11 @@ class AnnouncementDispatcher:
         return item
 
     def close(self, reason: str) -> None:
-        """Stop following the bus and drop what is queued or in flight with ``reason`` (restart, shutdown)."""
+        """Stop following the bus and drop what is queued or in flight with ``reason`` (restart, shutdown).
+
+        An announcement cut off this way may already have been partly heard; whoever queues it again (the
+        timer scheduler) delivers it at least once, possibly twice.
+        """
         if self._unsubscribe is None:
             return
         self._unsubscribe()
@@ -208,6 +216,8 @@ class AnnouncementDispatcher:
             self._in_flight = item
             self._phase = _Phase.SENT
             self._in_flight_response_id = None
+        if item.render is not None:
+            item.text = item.render()
         try:
             outcome = await self._inject(item.text, item.mode, item.id)
         except asyncio.CancelledError:
@@ -221,7 +231,7 @@ class AnnouncementDispatcher:
 
     def _settle(self, item: Announcement, outcome: InjectOutcome) -> None:
         if outcome.status == "added":
-            self._publish("announce.sent", item)
+            self._publish("announce.sent", item, text=item.text)
         elif outcome.status == "busy":
             self._put_back(item)
         elif self._in_flight is not item or self._phase is not _Phase.SENT:
@@ -276,7 +286,7 @@ class AnnouncementDispatcher:
         self._in_flight = item
         self._phase = _Phase.SPEAKING
         self._in_flight_response_id = response_id
-        self._publish("announce.sent", item, response_id=response_id)
+        self._publish("announce.sent", item, response_id=response_id, text=item.text)
 
     def _heard(self) -> None:
         item = self._in_flight

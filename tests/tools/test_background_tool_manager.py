@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from reachy_mini_conversation_app.events import Event, EventBus
+from reachy_mini_conversation_app.tools.core_tools import CURRENT_TOOL_CALL
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     ToolProgress,
@@ -607,6 +608,33 @@ async def test_tool_lifecycle_is_published(result: dict[str, Any] | None, cancel
     assert [e.kind for e in events] == ["tool.accepted", final_kind]
     assert all(e.correlation_id == "call-1" and e.payload["task_id"] == tool.tool_id for e in events)
     assert events[0].payload["long_running"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_call_handed_off_ends_with_its_new_owner_not_with_task_done() -> None:
+    """A tool that hands its task to the timer scheduler gets tool.accepted only: the scheduler ends the task."""
+    bus = EventBus()
+    events: list[Event] = []
+    bus.subscribe(events.append)
+    manager = BackgroundToolManager()
+    manager.set_event_bus(bus)
+    routine = MagicMock(spec=ToolCallRoutine)
+    routine.tool_name = "set_timer"
+    routine.args_json_str = "{}"
+
+    async def hand_off(_manager: BackgroundToolManager) -> dict[str, Any]:
+        call = CURRENT_TOOL_CALL.get()
+        assert call is not None and call.id == "call-1"
+        call.handed_off = True
+        return {"status": "scheduled"}
+
+    routine.side_effect = hand_off
+    tool = await manager.start_tool("call-1", routine, is_idle_tool_call=False)
+    assert tool._task is not None
+    await tool._task
+
+    assert [e.kind for e in events] == ["tool.accepted"]
+    assert tool.status == ToolState.COMPLETED
 
 
 @pytest.mark.asyncio

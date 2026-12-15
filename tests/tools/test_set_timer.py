@@ -3,11 +3,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.events import Event, EventBus
 from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.tools.set_timer import SetTimer
-from reachy_mini_conversation_app.tools.core_tools import TOOL_CALL_ID, ToolDependencies
+from reachy_mini_conversation_app.tools.core_tools import CURRENT_TOOL_CALL, ToolCall, ToolDependencies
 
 
 def _deps() -> ToolDependencies:
@@ -55,13 +54,15 @@ async def test_set_timer_with_the_scheduler_returns_at_once_and_can_replace(monk
         raise AssertionError("set_timer must not wait with the scheduler")
 
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
-    TOOL_CALL_ID.set("call-1")
+    first_call, second_call = ToolCall("call-1"), ToolCall("call-2")
+    CURRENT_TOOL_CALL.set(first_call)
     first = await SetTimer()(deps, seconds=120, label="pasta")
-    TOOL_CALL_ID.set("call-2")
+    CURRENT_TOOL_CALL.set(second_call)
     second = await SetTimer()(deps, seconds=300, label="pasta", replaces="pasta")
     unmatched = await SetTimer()(deps, seconds=60, replaces="eggs")
 
     assert not SetTimer().runs_in_background(deps)
+    assert first_call.handed_off and second_call.handed_off  # the scheduler publishes these calls' outcomes
     assert first["status"] == "scheduled" and first["timer_id"].startswith("timer-")
     assert second["replaced"] == first["timer_id"]
     assert "No running timer matched" in unmatched["note"]
@@ -72,12 +73,13 @@ async def test_set_timer_with_the_scheduler_returns_at_once_and_can_replace(monk
     ]
 
 
-def test_set_timer_offers_replaces_only_with_the_dispatcher(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With the dispatcher off the model sees the baseline tool; with it on, the replaces argument and its hint."""
-    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", False)
-    baseline = SetTimer().spec()
-    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", True)
-    with_scheduler = SetTimer().spec()
+def test_set_timer_offers_replaces_only_with_the_scheduler() -> None:
+    """Without the app's scheduler the model sees the baseline tool; with it, the replaces argument and its hint."""
+    baseline = SetTimer().spec(_deps())
+    deps = ToolDependencies(
+        reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=TimerScheduler(":memory:", EventBus())
+    )
+    with_scheduler = SetTimer().spec(deps)
 
     assert "replaces" not in baseline["parameters"]["properties"]
     assert baseline["description"] == SetTimer.description

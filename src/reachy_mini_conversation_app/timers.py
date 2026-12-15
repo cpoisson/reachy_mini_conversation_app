@@ -1,9 +1,14 @@
 """Timers kept by the app, outside the realtime session, so a backend or app restart does not lose them.
 
-Timers are stored in SQLite and fired on the app's event loop. Firing publishes ``task.done``; the
-handler queues the announcement, and the dispatcher's ``announce.heard`` (announced) or a final
-``announce.dropped`` (dropped) closes the timer. A timer fired while no handler could announce it
-stays ``fired`` and is announced by the next handler (see :meth:`TimerScheduler.unannounced`).
+Timers are stored in SQLite and fired on the app's event loop. Their events carry the ``set_timer`` call id
+as correlation: ``task.scheduled``, then one of ``task.done``, ``task.cancelled`` or ``task.superseded``.
+On ``task.done`` the handler queues the announcement; the dispatcher's ``announce.heard`` (announced) or a
+final ``announce.dropped`` (dropped) closes the timer. A timer that rang while no handler could announce
+it stays ``fired`` and is announced by the next handler (see :meth:`TimerScheduler.unannounced`).
+
+Deadlines run on the monotonic clock, so a wall-clock jump (an NTP sync on a robot without a real-time
+clock) neither rings a timer early nor makes it look late. Wall time is only stored, to rebuild the
+deadlines after an app restart; a jump while running shifts the stored times by the same amount.
 Every method runs on the app's event loop.
 """
 
@@ -26,7 +31,8 @@ SOURCE = "timers"
 TIMER_TOOL_NAME = "set_timer"
 TimerState = Literal["scheduled", "fired", "announced", "dropped", "cancelled", "superseded"]
 _KEEP_FINISHED_S = 3600  # finished timers stay visible to task_status for an hour
-_MAX_SLEEP_S = 30.0  # recheck at least this often, in case the wall clock jumps
+_MAX_SLEEP_S = 30.0  # recheck at least this often, which also notices wall-clock jumps
+_WALL_JUMP_S = 1.0  # a change of the wall-minus-monotonic offset larger than this is a clock jump
 # Drops after which nobody will announce the timer; others (restart, shutdown) leave it for the next handler.
 _FINAL_DROP_REASONS = {"stale", "expired", "retries_exhausted"}
 
@@ -72,19 +78,35 @@ class Timer:
 class TimerScheduler:
     """Store timers in SQLite and publish their lifecycle on the app's event bus."""
 
-    def __init__(self, path: Path | str, bus: EventBus, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        path: Path | str,
+        bus: EventBus,
+        *,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         """Open (or create) the timer database at ``path``; ``:memory:`` keeps timers for this run only."""
         self._bus = bus
         self._clock = clock
+        self._monotonic = monotonic
         # Created on the main thread, then used only from the event loop's thread.
         self._db = sqlite3.connect(str(path), check_same_thread=False)
         self._db.row_factory = sqlite3.Row
+        # Commits run on the event loop: WAL with NORMAL sync skips the fsync of each one.
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
         with self._db:
             self._db.execute(_SCHEMA)
             self._db.execute(
                 "DELETE FROM timers WHERE state NOT IN ('scheduled', 'fired') AND updated_at < ?",
                 (clock() - _KEEP_FINISHED_S,),
             )
+        self._offset = clock() - monotonic()  # wall minus monotonic
+        self._deadlines: dict[str, float] = {}  # timer id -> monotonic due time
+        rows = self._db.execute("SELECT id, due_at FROM timers WHERE state IN ('scheduled', 'fired')").fetchall()
+        for row in rows:
+            self._deadlines[row["id"]] = row["due_at"] - self._offset
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._unsubscribe = bus.subscribe(self._on_announcement, {"announce.heard", "announce.dropped"})
@@ -107,15 +129,13 @@ class TimerScheduler:
             self._wake.clear()
             try:
                 self.fire_due()
-                delay = _MAX_SLEEP_S
-                row = self._db.execute("SELECT MIN(due_at) FROM timers WHERE state = 'scheduled'").fetchone()
-                if row[0] is not None:
-                    delay = min(max(row[0] - self._clock(), 0.0), _MAX_SLEEP_S)
+                deadlines = [self._deadline(timer) for timer in self._in_state("scheduled")]
+                delay = min([*deadlines, self._monotonic() + _MAX_SLEEP_S]) - self._monotonic()
             except sqlite3.Error as exc:
                 logger.warning("Timer scheduler failed: %s", exc)
                 delay = _MAX_SLEEP_S
             try:
-                await asyncio.wait_for(self._wake.wait(), delay)
+                await asyncio.wait_for(self._wake.wait(), max(delay, 0.0))
             except asyncio.TimeoutError:
                 pass
 
@@ -123,6 +143,7 @@ class TimerScheduler:
         self, seconds: int, label: str, *, call_id: str | None = None, replaces: str | None = None
     ) -> tuple[Timer, Timer | None]:
         """Add a timer; ``replaces`` (an active timer's id or label) supersedes that timer. Return both."""
+        self._follow_wall_clock()
         now = self._clock()
         old = self.find_active(replaces) if replaces else None
         timer = Timer(
@@ -142,10 +163,14 @@ class TimerScheduler:
                 (timer.id, label, seconds, timer.due_at, now, now, timer.state, call_id),
             )
             if old is not None:
-                self._db.execute(
-                    "UPDATE timers SET state = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
+                cursor = self._db.execute(
+                    "UPDATE timers SET state = 'superseded', superseded_by = ?, updated_at = ?"
+                    " WHERE id = ? AND state = 'scheduled'",
                     (timer.id, now, old.id),
                 )
+                if cursor.rowcount != 1:
+                    old = None
+        self._deadlines[timer.id] = self._monotonic() + seconds
         self._publish("task.scheduled", timer, label=label, seconds=seconds, due_at=timer.due_at)
         if old is not None:
             self._publish("task.superseded", old, by=timer.id)
@@ -163,20 +188,21 @@ class TimerScheduler:
 
     def fire_due(self) -> list[Timer]:
         """Fire every scheduled timer whose time has come, publishing ``task.done`` for each."""
-        now = self._clock()
-        rows = self._db.execute(
-            "SELECT * FROM timers WHERE state = 'scheduled' AND due_at <= ? ORDER BY due_at", (now,)
-        ).fetchall()
+        self._follow_wall_clock()
         fired: list[Timer] = []
-        for timer in map(_timer, rows):
-            if not self._move(timer, "scheduled", "fired"):
+        for timer in self._in_state("scheduled"):
+            late_s = self.seconds_past_due(timer)
+            if late_s < 0 or not self._move(timer, "scheduled", "fired"):
                 continue
-            late_s = round(now - timer.due_at, 1)
             if late_s > 1:
                 logger.info("Timer %s fired %.0f s late", timer.id, late_s)
-            self._publish("task.done", timer, result=timer.result(), due_at=timer.due_at, late_s=late_s)
+            self._publish("task.done", timer, result=timer.result(), due_at=timer.due_at, late_s=round(late_s, 1))
             fired.append(timer)
         return fired
+
+    def seconds_past_due(self, timer: Timer) -> float:
+        """Seconds since ``timer`` was due, on the monotonic clock; negative while it is still running."""
+        return self._monotonic() - self._deadline(timer)
 
     def get(self, timer_id: str) -> Timer | None:
         """Return the timer with this id, in whatever state."""
@@ -185,12 +211,11 @@ class TimerScheduler:
 
     def find_active(self, key: str) -> Timer | None:
         """Return the scheduled timer with id ``key``, else the latest one labelled ``key`` (any case)."""
-        row = self._db.execute(
-            "SELECT * FROM timers WHERE state = 'scheduled' AND (id = ? OR lower(label) = lower(?))"
-            " ORDER BY id = ? DESC, created_at DESC LIMIT 1",
-            (key, key.strip(), key),
-        ).fetchone()
-        return None if row is None else _timer(row)
+        active = sorted(self._in_state("scheduled"), key=lambda timer: timer.created_at, reverse=True)
+        label = key.strip().casefold()
+        return next((t for t in active if t.id == key), None) or next(
+            (t for t in active if t.label.casefold() == label), None
+        )
 
     def recent(self) -> list[Timer]:
         """Return the timers still pending and those finished in the last hour, newest first."""
@@ -202,8 +227,31 @@ class TimerScheduler:
 
     def unannounced(self) -> list[Timer]:
         """Return the timers that rang but were not announced yet, oldest first."""
-        rows = self._db.execute("SELECT * FROM timers WHERE state = 'fired' ORDER BY due_at").fetchall()
+        return self._in_state("fired")
+
+    def _in_state(self, state: TimerState) -> list[Timer]:
+        rows = self._db.execute("SELECT * FROM timers WHERE state = ? ORDER BY due_at", (state,)).fetchall()
         return [_timer(row) for row in rows]
+
+    def _deadline(self, timer: Timer) -> float:
+        deadline = self._deadlines.get(timer.id)
+        if deadline is None:
+            deadline = self._deadlines[timer.id] = timer.due_at - self._offset
+        return deadline
+
+    def _follow_wall_clock(self) -> None:
+        """After a wall-clock jump, shift the stored due times so a reload after an app restart stays right."""
+        offset = self._clock() - self._monotonic()
+        jump = offset - self._offset
+        if abs(jump) <= _WALL_JUMP_S:
+            return
+        logger.info("Wall clock jumped by %.0f s; timers keep their monotonic deadlines", jump)
+        self._offset = offset
+        with self._db:
+            self._db.execute(
+                "UPDATE timers SET due_at = due_at + ? WHERE state IN ('scheduled', 'fired')",
+                (jump,),
+            )
 
     def _move(self, timer: Timer, from_state: TimerState, to_state: TimerState) -> bool:
         """Change the state only if it still is ``from_state``, so a timer fires or closes once."""
@@ -230,7 +278,14 @@ class TimerScheduler:
         self._bus.publish(
             kind,
             SOURCE,
-            {"call_id": timer.call_id, "task_id": timer.id, "name": TIMER_TOOL_NAME, "long_running": True, **payload},
+            {
+                "call_id": timer.call_id,
+                "task_id": timer.id,
+                "timer_id": timer.id,
+                "name": TIMER_TOOL_NAME,
+                "long_running": True,
+                **payload,
+            },
             correlation_id=timer.correlation_id,
         )
 

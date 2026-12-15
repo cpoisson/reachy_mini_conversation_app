@@ -15,7 +15,8 @@ from pydantic import Field, BaseModel, PrivateAttr
 
 from reachy_mini_conversation_app.events import EventBus, compact
 from reachy_mini_conversation_app.tools.core_tools import (
-    TOOL_CALL_ID,
+    CURRENT_TOOL_CALL,
+    ToolCall,
     ToolDependencies,
     _safe_load_obj,
     dispatch_tool_call,
@@ -210,7 +211,8 @@ class BackgroundToolManager(BaseModel):
         tool_call_routine: ToolCallRoutine,
     ) -> None:
         """Execute the tool and handle completion."""
-        TOOL_CALL_ID.set(background_tool.id)
+        call = ToolCall(background_tool.id)
+        CURRENT_TOOL_CALL.set(call)
         result: dict[str, Any] = await tool_call_routine(self)
         background_tool.completed_at = time.monotonic()
         error = result.get("error")
@@ -232,7 +234,8 @@ class BackgroundToolManager(BaseModel):
             background_tool.result = result
             background_tool.status = ToolState.COMPLETED
             logger.debug(f"Background tool completed: {background_tool.tool_name} (id={background_tool.id})")
-            self._publish("task.done", background_tool, result=compact(result))
+            if not call.handed_off:
+                self._publish("task.done", background_tool, result=compact(result))
 
         await self._notification_queue.put(background_tool.get_notification())
         logger.debug(f"Queued notification for tool: {background_tool.tool_name} (id={background_tool.id})")
