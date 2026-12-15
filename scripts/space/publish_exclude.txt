@@ -1,0 +1,33 @@
+# Glob patterns passed to `hf upload` as --exclude by scripts/build_space.sh: what the build keeps for its
+# checks but never sends to the Space. One pattern per line; lines starting with # are ignored. Patterns
+# match paths relative to the build directory (fnmatch: * also crosses /).
+
+# Tests and maintainer material: run on the build, not shipped.
+tests/*
+scripts/*
+utils/*
+docs/*
+.opencode/*
+AGENTS.md
+CLAUDE.md
+CONTRIBUTING.md
+CODE_OF_CONDUCT.md
+RELEASE.md
+TALKER_REASONER.md
+allurerc.mjs
+uv.lock
+# Local environment, secrets and litter.
+.env
+.venv/*
+*.DS_Store
+.gitignore
+# Caches and build output.
+*__pycache__*
+*.pyc
+.mypy_cache/*
+.pytest_cache/*
+.ruff_cache/*
+.coverage
+build/*
+dist/*
+*.egg-info*
