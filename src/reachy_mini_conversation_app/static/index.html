@@ -62,6 +62,22 @@
         </a>
         <button
           type="button"
+          class="app-shell__icon-btn app-shell__tools app-shell__tasks"
+          data-component="tasks-toggle"
+          aria-controls="tasks-panel"
+          aria-expanded="false"
+          aria-label="Show tasks"
+          hidden
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 6h11M9 12h11M9 18h11"/>
+            <path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/>
+          </svg>
+          <span>Tasks</span>
+          <span class="app-shell__tasks-count" data-component="tasks-count" hidden></span>
+        </button>
+        <button
+          type="button"
           class="app-shell__icon-btn app-shell__conversation"
           data-component="conversation-toggle"
           aria-controls="talk-log"

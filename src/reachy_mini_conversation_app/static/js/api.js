@@ -140,6 +140,8 @@ export const applyPersonality = (name, { persist = false, force = false } = {}) 
 export const deletePersonality = (name) => rpcCall("personalities.delete", { name });
 
 export const getConversationHistory = () => rpcCall("conversation.history");
+export const listTasks = () => rpcCall("tasks.list");
+export const cancelTask = (taskId) => rpcCall("tasks.cancel", { task_id: taskId });
 export const getMicState = () => rpcCall("conversation.mic", {});
 export const setMicMuted = (muted) => rpcCall("conversation.mic", { muted });
 

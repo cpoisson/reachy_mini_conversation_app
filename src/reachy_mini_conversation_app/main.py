@@ -24,6 +24,7 @@ from reachy_mini_conversation_app.utils import (
 from reachy_mini_conversation_app.config import resolve_instance_path
 from reachy_mini_conversation_app.events import EventBus, JsonlTrace
 from reachy_mini_conversation_app.timers import TimerScheduler
+from reachy_mini_conversation_app.task_view import TaskView
 from reachy_mini_conversation_app.delegation import DelegationClient
 
 
@@ -298,6 +299,7 @@ def run(
         startup_accessory_personality=accessory_personality,
         tool_deps=deps,
         camera_forced_off=args.no_camera,
+        tasks=TaskView(events, timers=timers, delegation=delegation),
     )
 
     # The page is served immediately, so the API must be live before the slow startup work below.
