@@ -1,0 +1,71 @@
+# Testing the Reasoner Experiment on a Reachy Mini
+
+Build of `{{REF}}` at commit `{{SHA}}` from {{FORK_URL}}.
+
+The commands assume a Reachy Mini Wireless reachable as `reachy-mini.local`, with user `pollen`. The app
+keeps its settings, memory and trace in `/home/pollen/.config/reachy_mini/reasoner_experiment/`, called
+the settings directory below. The conversation app's own settings are not read.
+
+## Start and stop
+
+Start **Reasoner Experiment** (`reachy_mini_reasoner_experiment`) from the dashboard,
+<http://reachy-mini.local:8000>, or:
+
+```bash
+curl -X POST http://reachy-mini.local:8000/api/apps/start-app/reachy_mini_reasoner_experiment
+curl -X POST http://reachy-mini.local:8000/api/apps/stop-current-app
+```
+
+The app's web UI is at <http://reachy-mini.local:7860/>. It starts with the default personality, which has
+the `set_timer`, `task_status` and `task_cancel` tools.
+
+At start the app logs which mode it runs in:
+
+```bash
+ssh pollen@reachy-mini.local 'journalctl -u reachy-mini-daemon --since "5 min ago" | grep -E "Announcement dispatcher|Instance directory"'
+```
+
+## Dispatcher on or off
+
+The dispatcher is on by default. To compare with the behaviour of upstream #619, turn it off, then restart
+the app:
+
+```bash
+# Off (baseline)
+ssh pollen@reachy-mini.local 'f=~/.config/reachy_mini/reasoner_experiment/.env; touch $f; sed -i "/^ANNOUNCEMENT_DISPATCHER_ENABLED=/d" $f; echo ANNOUNCEMENT_DISPATCHER_ENABLED=0 >> $f'
+# On again
+ssh pollen@reachy-mini.local 'sed -i "/^ANNOUNCEMENT_DISPATCHER_ENABLED=/d" ~/.config/reachy_mini/reasoner_experiment/.env'
+
+curl -X POST http://reachy-mini.local:8000/api/apps/restart-current-app
+```
+
+`ANNOUNCEMENT_QUIET_GAP_MS` (default 600) and `ANNOUNCEMENT_TURN_TIMEOUT_S` (default 10) go in the same `.env`.
+
+## The trace
+
+Every tool call, task, conversation-state change and announcement is appended, one JSON object per line,
+to `events.jsonl` in the settings directory. The file grows across runs and `ts.mono` restarts with each
+run, so move it aside between runs (app stopped) and label each copy:
+
+```bash
+ssh pollen@reachy-mini.local 'cd ~/.config/reachy_mini/reasoner_experiment && mv events.jsonl events-on-1.jsonl'
+scp 'pollen@reachy-mini.local:.config/reachy_mini/reasoner_experiment/events-*.jsonl' .
+```
+
+Set `EVENT_TRACE_PATH` in the `.env` to write elsewhere.
+
+## UC1: a timer and when the robot speaks
+
+Run each step with the dispatcher on, then off. Note what you heard and keep the trace of each run.
+
+| Step | What you do | Dispatcher on | Dispatcher off (#619) |
+|---|---|---|---|
+| a | "Set a timer for 30 seconds." Then stay silent. | About 30 s later, the robot says the timer is done. | Same. |
+| b | Set a 30 s timer, and start talking just before it ends; keep talking a few seconds. | The robot waits until you stop and it has answered you, then announces the timer after a short pause (about 0.6 s). It does not talk over you. | The announcement can start while you are still talking, or just after your turn, mixed with its reply to you. |
+| c | Set a 30 s timer, then ask a long question at about 20 s ("Tell me the whole story of the Moon landing"), so the timer ends while the robot answers. | The robot finishes its answer, its audio ends, then after a short pause it announces the timer. | The announcement follows the end of the answer's generation, which comes before its audio ends: the announcement plays right after the answer, with no pause. |
+| d | Set a 10 s timer; when the robot starts announcing it, talk over it for a few seconds ("wait, wait, I'm not done"). | The announcement stops (a very short word may not stop it; it then counts as heard); once you are done and it has answered you, the robot says it again (at most two more times). Trace: `announce.interrupted` with `counted: true`, then a new `announce.sent`. | The announcement stops and is not repeated. |
+| e | Set a 60 s timer, then say "cancel the timer" before it ends. | Nothing is announced. Trace: `task.cancelled` with `reason: "user"`, no `announce.sent` for it. | Nothing is announced. |
+
+In the trace, an announcement goes through `announce.queued`, `announce.sent`, then `announce.heard`, or
+`announce.interrupted` and back to `sent`, or `announce.dropped`. With the dispatcher off there are no
+`announce.*` events, only `task.*` and `conv.*`.
