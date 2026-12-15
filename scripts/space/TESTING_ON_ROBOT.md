@@ -84,3 +84,42 @@ Ask "what timers are running?" at any point: `task_status` lists the app's timer
 In the trace, an announcement goes through `announce.queued`, `announce.sent`, then `announce.heard`, or
 `announce.interrupted` and back to `sent`, or `announce.dropped`. With the dispatcher off there are no
 `announce.*` events, only `task.*` and `conv.*`.
+
+## Delegate: questions answered by a decision backend
+
+Builds from #10 on. With the dispatcher on and a decision backend configured, the default personality also
+gets the `delegate` tool: the robot hands a question it cannot answer itself to the backend, says a short
+lead-in, and says the answer when it comes, without talking over you.
+
+On the Mac, in the decision backend service's directory, with a token of at least 16 characters:
+
+```bash
+export DECISION_BACKEND_TOKEN=$(openssl rand -hex 16); echo $DECISION_BACKEND_TOKEN
+uv run decision-backend --host 0.0.0.0 --port 8780
+```
+
+For a run without Inference Providers, add `--backend stub` (echo after `--stub-delay` seconds) or
+`--backend stub-fail`; `--allow-override` is only for stub runs that pick the backend per request with curl.
+
+On the robot, point the app at it (replace `<mac-hostname>` and `<token>`), restart the app, and check:
+
+```bash
+ssh pollen@reachy-mini.local 'f=~/.config/reachy_mini/reasoner_experiment/.env; touch $f; sed -i "/^DECISION_BACKEND_/d" $f; printf "DECISION_BACKEND_URL=http://<mac-hostname>.local:8780\nDECISION_BACKEND_TOKEN=<token>\n" >> $f'
+curl -X POST http://reachy-mini.local:8000/api/apps/restart-current-app
+ssh pollen@reachy-mini.local 'curl -s -H "Authorization: Bearer <token>" http://<mac-hostname>.local:8780/health'
+ssh pollen@reachy-mini.local 'journalctl -u reachy-mini-daemon --since "5 min ago" | grep -E "Delegating to the decision backend|delegate"'
+```
+
+The request and the last few turns of the conversation are sent to the backend. `DELEGATE_STALE_AFTER_S`
+(default 300) and `DELEGATE_CONNECT_BUDGET_S` (default 5) go in the same `.env`. With the dispatcher off, the
+tool is not offered.
+
+| Step | What you do | Expected |
+|---|---|---|
+| a | "Résume-moi les nouveautés de speech-to-speech." Then stay silent. | A short lead-in ("je regarde"), then, once the backend answers (a few seconds with Inference Providers), the answer in French, in one to three sentences. The inference backend has no web access: the flow is under test, not the content. Trace, under the `delegate` call id: `tool.requested`, `tool.accepted`, `task.routed`, `task.done`, then `announce.queued`, `announce.sent`, `announce.heard`. |
+| b | Same question, then right after the lead-in change subject ("au fait, quelle heure est-il ?") and keep talking a little. | The robot answers the new question; the delegated answer comes after, once you are silent and that reply has played, after the quiet gap. It never starts over you. Kept talking for more than 5 minutes after the question: it is dropped (`announce.dropped` with `reason: "expired"`). |
+| c | Ask, then before the answer rephrase: "non, plutôt les nouveautés de Reachy Mini." | Only the second answer is spoken. Trace: the first call ends with `task.superseded` (`by` the second call id), the second with `task.done`. If the first answer had already arrived but was not spoken: `task.withdrawn` and `announce.dropped` with `reason: "superseded"`. |
+| d | Stop the backend (Ctrl-C), then ask. | The lead-in, then within about 5 s one sentence saying the robot could not reach its backend. Trace: `task.failed` with `failure: "unreachable"`. A backend stopped while it works on a request ends it with its own note, said in one sentence; a backend killed (`kill -9`) and restarted gives "lost" (`failure: "lost"`). |
+
+Ask "qu'est-ce qui tourne en ce moment ?" while a request runs: `task_status` lists it. "Laisse tomber" cancels
+it (`task_cancel`): nothing is announced, even if the answer had already arrived.

@@ -33,6 +33,7 @@ class Run:
             backend.token,
             transport=backend.transport,
             retry_delays_s=(0.0, 0.01, 0.01),
+            connect_budget_s=1.0,
             clock=clock,
         )
 
@@ -119,14 +120,43 @@ async def test_failure_keeps_the_backends_spoken_note(run: Run, backend: FakeDec
 
 
 @pytest.mark.asyncio
-async def test_unreachable_backend_fails_the_request_after_the_retries(run: Run, backend: FakeDecisionBackend) -> None:
-    """Connections refused: after the bounded retries, one task.failed saying the backend could not be reached."""
+async def test_unreachable_backend_fails_within_the_connect_budget(run: Run, backend: FakeDecisionBackend) -> None:
+    """Connections refused before the request is posted: a few attempts, then task.failed within the 1 s budget."""
     backend.down = True
+    started = time.monotonic()
     run.client.submit("call-1", "What's the weather?", "en")
     await _until(lambda: run.terminal("call-1") != [])
+    elapsed = time.monotonic() - started
     await asyncio.sleep(0.05)
+    assert 0.4 < elapsed < 1.2
     assert [(e.kind, e.payload["failure"]) for e in run.terminal("call-1")] == [("task.failed", "unreachable")]
     assert "ConnectError" in run.terminal("call-1")[0].payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_once_posted_the_longer_retry_budget_applies(tmp_path: Path, backend: FakeDecisionBackend) -> None:
+    """The backend goes down after taking the request, for longer than the connect budget: the stream is resumed."""
+    current = Run(tmp_path / "timers.sqlite3", backend)
+    current.client = DelegationClient(
+        tmp_path / "timers.sqlite3",
+        current.bus,
+        "http://backend.local",
+        backend.token,
+        transport=backend.transport,
+        retry_delays_s=(0.2, 0.2, 0.2, 0.2),
+        connect_budget_s=0.1,
+    )
+    current.client.submit("call-1", "Summarise the news", "en")
+    await _until(lambda: "call-1" in backend.tasks and backend.stream_requests != [])
+    backend.down = True
+    backend.drop_streams("call-1")
+    await asyncio.sleep(0.5)
+    backend.down = False
+    await _until(lambda: len(backend.stream_requests) == 2)
+    backend.emit("call-1", "done", result={"speakable": "Quiet day.", "details": None})
+    await _until(lambda: current.terminal("call-1") != [])
+    assert [e.kind for e in current.terminal("call-1")] == ["task.done"]
+    current.client.close()
 
 
 @pytest.mark.asyncio
@@ -330,8 +360,11 @@ async def test_parser_reads_comments_multiline_data_crlf_and_fields_without_a_sp
 @pytest.mark.asyncio
 async def test_server_errors_are_retried(run: Run, backend: FakeDecisionBackend) -> None:
     """A 503 on POST and a 502 on the stream are retried, not taken as a refusal."""
-    backend.answer_next = [503, 502]
+    backend.answer_next = [503]
     await _submitted(run, backend)
+    backend.answer_next = [502]
+    backend.drop_streams("call-1")
+    await _until(lambda: backend.answer_next == [] and len(backend.stream_requests) == 2)
     backend.emit("call-1", "done", result={"speakable": "Quiet day.", "details": None})
     await _until(lambda: run.terminal("call-1") != [])
     assert [e.kind for e in run.terminal("call-1")] == ["task.done"]

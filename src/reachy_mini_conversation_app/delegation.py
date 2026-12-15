@@ -31,7 +31,7 @@ from collections.abc import Callable, Sequence, Coroutine
 
 import httpx
 
-from reachy_mini_conversation_app.config import DEFAULT_DELEGATE_STALE_AFTER_S
+from reachy_mini_conversation_app.config import DEFAULT_DELEGATE_STALE_AFTER_S, DEFAULT_DELEGATE_CONNECT_BUDGET_S
 from reachy_mini_conversation_app.events import Event, EventBus
 from reachy_mini_conversation_app.timers import FINAL_DROP_REASONS
 from reachy_mini_conversation_app.mcp_client import is_local_network_host
@@ -51,10 +51,12 @@ Failure = Literal["unreachable", "rejected", "lost", "timeout", "error"]
 _SCHEMA_VERSION = 1
 _KEEP_FINISHED_S = 3600  # finished requests stay visible to task_status for an hour
 _RECENT_TURNS = 6
-# Waits before each new attempt after a failed connection or a dropped stream; long enough to span a backend restart.
+# Once the request is posted, waits before each new attempt after a failed connection or a dropped stream; long
+# enough to span a backend restart. Before that, the connect budget applies: the user just heard a lead-in.
 DEFAULT_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 15.0)
 # The backend sends a keepalive comment every 15 s while a request runs: three missed means a dead connection.
-_TIMEOUT = httpx.Timeout(10.0, read=45.0)
+_TIMEOUT = httpx.Timeout(10.0, connect=2.0, read=45.0)
+_POST_RETRY_S = 0.5  # wait between posting attempts, within the connect budget
 _WATCHDOG_MARGIN_S = 30.0  # past the deadline, the backend's own deadline cancel had this long to arrive
 
 _SCHEMA = """
@@ -118,6 +120,7 @@ class DelegationClient:
         token: str | None = None,
         *,
         stale_after_s: float = DEFAULT_DELEGATE_STALE_AFTER_S,
+        connect_budget_s: float = DEFAULT_DELEGATE_CONNECT_BUDGET_S,
         transport: httpx.AsyncBaseTransport | None = None,
         retry_delays_s: Sequence[float] = DEFAULT_RETRY_DELAYS_S,
         clock: Callable[[], float] = time.time,
@@ -132,6 +135,7 @@ class DelegationClient:
         if parsed.scheme == "http" and not is_local_network_host((parsed.hostname or "").lower()):
             logger.warning("The decision backend at %s is reached over plain HTTP outside the local network", base_url)
         self.stale_after_s = stale_after_s
+        self.connect_budget_s = connect_budget_s
         self._transport = transport
         self._retry_delays_s = tuple(retry_delays_s)
         self._clock = clock
@@ -298,17 +302,25 @@ class DelegationClient:
                 logger.warning("Delegated request %s: could not close it: %s", task_id, store_error)
 
     async def _follow_to_the_end(self, task_id: str, context: list[dict[str, str]]) -> None:
-        """Post the request if needed, then follow its stream to the terminal event, retrying transport errors."""
+        """Post the request if needed, then follow its stream to the terminal event, retrying transport errors.
+
+        Posting gets ``connect_budget_s`` in all, so an unreachable backend is reported within seconds of the
+        lead-in; the longer retry budget applies only once the backend has the request.
+        """
         failures = 0
         error = "could not reach the decision backend"
+        loop = asyncio.get_running_loop()
+        post_deadline = loop.time() + self.connect_budget_s
         async with self._client() as client:
             while True:
                 delegation = self.get(task_id)
                 if delegation is None or delegation.state != "running":
                     return
+                posted = bool(delegation.posted)
                 try:
-                    if not delegation.posted:
-                        await self._post(client, delegation, context)
+                    if not posted:
+                        await self._post(client, delegation, context, max(post_deadline - loop.time(), 0.1))
+                        posted = True
                     if await self._stream(client, task_id):
                         return
                     failures = 0  # the stream was alive before it dropped: a new run of attempts
@@ -320,13 +332,21 @@ class DelegationClient:
                 except (httpx.HTTPError, _BackendUnavailable) as exc:
                     logger.warning("Delegated request %s: transport error: %s", task_id, exc)
                     error = f"{type(exc).__name__}: {exc}"
+                if not posted:
+                    if loop.time() + _POST_RETRY_S >= post_deadline:
+                        self._finish(task_id, "failed", failure="unreachable", error=error)
+                        return
+                    await asyncio.sleep(_POST_RETRY_S)
+                    continue
                 if failures >= len(self._retry_delays_s):
                     self._finish(task_id, "failed", failure="unreachable", error=error)
                     return
                 await asyncio.sleep(self._retry_delays_s[failures])
                 failures += 1
 
-    async def _post(self, client: httpx.AsyncClient, delegation: Delegation, context: list[dict[str, str]]) -> None:
+    async def _post(
+        self, client: httpx.AsyncClient, delegation: Delegation, context: list[dict[str, str]], timeout_s: float
+    ) -> None:
         body: dict[str, Any] = {
             "task_id": delegation.task_id,
             "text": delegation.text,
@@ -336,7 +356,8 @@ class DelegationClient:
             "deadline_s": self.stale_after_s or None,
             "replaces": delegation.replaces,
         }
-        response = await client.post("/tasks", json=body)
+        connect_s = min(timeout_s, _TIMEOUT.connect or timeout_s)
+        response = await client.post("/tasks", json=body, timeout=httpx.Timeout(timeout_s, connect=connect_s))
         _raise_for_unavailable(response)
         # 409: an earlier post got through before the app restarted or its answer was lost.
         if response.status_code not in (202, 409):

@@ -220,12 +220,20 @@ def run(
             backend = (config.DECISION_BACKEND_URL, config.DECISION_BACKEND_TOKEN)
             try:
                 delegation = DelegationClient(
-                    timers_path, events, *backend, stale_after_s=config.DELEGATE_STALE_AFTER_S
+                    timers_path,
+                    events,
+                    *backend,
+                    stale_after_s=config.DELEGATE_STALE_AFTER_S,
+                    connect_budget_s=config.DELEGATE_CONNECT_BUDGET_S,
                 )
             except sqlite3.Error as e:
                 logger.warning("Delegation store unusable (%s); requests will not survive an app restart", e)
                 delegation = DelegationClient(
-                    ":memory:", events, *backend, stale_after_s=config.DELEGATE_STALE_AFTER_S
+                    ":memory:",
+                    events,
+                    *backend,
+                    stale_after_s=config.DELEGATE_STALE_AFTER_S,
+                    connect_budget_s=config.DELEGATE_CONNECT_BUDGET_S,
                 )
             # Read once: changing the URL or token takes an app restart.
             logger.info("Delegating to the decision backend at %s", config.DECISION_BACKEND_URL)

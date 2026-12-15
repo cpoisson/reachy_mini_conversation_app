@@ -433,6 +433,7 @@ class App:
                 backend.token,
                 transport=backend.transport,
                 retry_delays_s=(0.0, 0.01),
+                connect_budget_s=0.5,
                 stale_after_s=stale_after_s,
                 clock=clock,
             )
