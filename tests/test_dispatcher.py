@@ -693,3 +693,54 @@ async def test_gap_is_longer_in_a_conversation_than_when_idle(
     clock.advance(0.2)
     await dispatcher.pump()
     assert len(robot.injected) == 2
+
+
+@pytest.mark.asyncio
+async def test_unheard_cut_off_is_retracted_and_a_high_priority_item_retries_at_the_quiet_gap(
+    bus: EventBus, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """Cut before its audio: taken back, then sent the quiet gap after the reply to the user, not the conversation gap."""
+    retracted: list[str] = []
+    dispatcher = AnnouncementDispatcher(bus, robot.inject, retract=retracted.append)
+    item = dispatcher.enqueue("pasta timer done", priority="high")
+    clock.advance(1.0)
+    await dispatcher.pump()
+    robot.user_speaking(True)
+    robot.response_done(_last_response_id(events), state="cancelled")
+    assert retracted == [item.id]
+
+    clock.advance(1.0)
+    robot.user_speaking(False)
+    robot.response_done(robot.response_created(), playback_s=1.0)
+    clock.advance(1.0 + 0.5)
+    await dispatcher.pump()
+    assert len(robot.injected) == 1
+    clock.advance(0.2)
+    await dispatcher.pump()
+    assert len(robot.injected) == 2
+
+    robot.audio_started(_last_response_id(events))
+    clock.advance(1.5)
+    robot.user_speaking(True)
+    robot.response_done(_last_response_id(events), state="cancelled")
+    assert retracted == [item.id]  # heard for 1.5 s: it stays in the conversation
+
+
+@pytest.mark.asyncio
+async def test_only_an_announcement_cut_off_unheard_can_be_heard_in_the_conversation(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """A queued item never sent stays queued; once cut off unheard, a reply telling the user settles it."""
+    dispatcher.enqueue("pasta timer done", task_id="timer-1", correlation_id="call-1")
+    dispatcher.heard_in_conversation("timer-1", by="task_status")
+    assert len(dispatcher.pending) == 1
+
+    clock.advance(1.0)
+    await dispatcher.pump()
+    robot.response_done(_last_response_id(events), state="cancelled")
+    dispatcher.heard_in_conversation("timer-1", by="task_status")
+    assert dispatcher.pending == []
+    heard = [e for e in events if e.kind == "announce.heard"]
+    assert [(e.payload["via"], e.payload["by"], e.correlation_id) for e in heard] == [
+        ("user_turn", "task_status", "call-1")
+    ]

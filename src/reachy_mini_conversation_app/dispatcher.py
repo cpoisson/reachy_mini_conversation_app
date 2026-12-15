@@ -6,9 +6,12 @@ turn has been answered, no response is active and playback has ended plus a quie
 longer while a conversation is going on. Each item is rechecked just before sending (its task
 cancelled or superseded, its result withdrawn, or expired). Its response is recognised by the
 announcement id it carries; if that response is cancelled or fails, or its playback is interrupted,
-the item is queued again. A cut-off spends a retry only once the user heard a second or so of it; a
-high-priority item is never dropped for retries, and after two such cut-offs the robot shows it is
-waiting to speak and holds the item for a longer silence.
+the item is queued again. A cut-off spends a retry only once the user heard a second or so of it;
+cut sooner, its input is taken back out of the conversation, so the model does not know what the
+user never heard. A high-priority item is never dropped for retries, and after two counted cut-offs
+the robot shows it is waiting to speak and holds the item for a longer silence. A queued item the
+conversation already told the user about (see :meth:`AnnouncementDispatcher.heard_in_conversation`)
+is not said again.
 """
 
 import uuid
@@ -74,6 +77,7 @@ class Announcement:
     priority: Priority = "normal"  # high and urgent are never dropped for retries
     expires_at: float | None = None
     attempts: int = 0
+    cut_unheard: bool = False  # sent and cut off before the user heard it
     enqueued_at: float = 0.0
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
@@ -99,6 +103,7 @@ class AnnouncementDispatcher:
         *,
         can_create: Callable[[], bool] = lambda: True,
         cue: Callable[[], None] = lambda: None,
+        retract: Callable[[str], None] = lambda _item_id: None,
         quiet_gap_s: float = DEFAULT_QUIET_GAP_S,
         conversation_gap_s: float = DEFAULT_CONVERSATION_GAP_S,
         conversation_window_s: float = DEFAULT_CONVERSATION_WINDOW_S,
@@ -109,13 +114,15 @@ class AnnouncementDispatcher:
     ) -> None:
         """Follow ``bus``; ``can_create`` reports whether the handler has no response request of its own pending.
 
-        ``cue`` shows the user, without words, that the robot is waiting to say something.
+        ``cue`` shows the user, without words, that the robot is waiting to say something. ``retract`` takes the
+        input of an announcement (by id) that was cut off unheard back out of the conversation.
         """
         self._bus = bus
         self._clock = bus.clock
         self._inject = inject
         self._can_create = can_create
         self._cue = cue
+        self._retract = retract
         self.quiet_gap_s = quiet_gap_s
         self.conversation_gap_s = conversation_gap_s
         self.conversation_window_s = conversation_window_s
@@ -200,6 +207,14 @@ class AnnouncementDispatcher:
         self._queue_item(item)
         self._wake.set()
         return item
+
+    def heard_in_conversation(self, task_id: str, *, by: str) -> None:
+        """Mark heard the queued announcement of ``task_id`` cut off unheard: a reply to the user told them instead."""
+        item = next((item for item in self._queue if item.task_id == task_id and item.cut_unheard), None)
+        if item is None:
+            return
+        self._queue.remove(item)
+        self._publish("announce.heard", item, via="user_turn", by=by)
 
     def close(self, reason: str) -> None:
         """Stop following the bus and drop what is queued or in flight with ``reason`` (restart, shutdown).
@@ -292,7 +307,9 @@ class AnnouncementDispatcher:
             logger.info("User turn unanswered for %.0f s; no longer waiting for it", self.turn_timeout_s)
             self._turn_open = False
         in_conversation = now - self._conversation_at < self.conversation_window_s
-        gap = self.conversation_gap_s if in_conversation else self.quiet_gap_s
+        # Cut off unheard, a high-priority item goes at the first gap after the reply to the user's turn.
+        retry_now = item.persistent and item.cut_unheard
+        gap = self.conversation_gap_s if in_conversation and not retry_now else self.quiet_gap_s
         if item.persistent and item.attempts >= _CUE_AFTER_CUTS:
             gap = max(gap, self.cued_gap_s)
         if now < max(self._quiet_since, self._playback_until) + gap:
@@ -338,7 +355,11 @@ class AnnouncementDispatcher:
         """Re-queue the item in flight the user cut off; it spends a retry only if they heard enough of it."""
         played_s = 0.0 if self._audio_from is None else max(0.0, now - self._audio_from)
         if played_s < self.heard_after_s:
+            item = self._in_flight
             self._interrupt("cut_before_heard", counts=False, played_s=round(played_s, 3))
+            if item is not None:
+                item.cut_unheard = True
+                self._retract(item.id)
         else:
             self._interrupt(reason, played_s=round(played_s, 3))
 
