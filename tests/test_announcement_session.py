@@ -23,6 +23,8 @@ from reachy_mini_conversation_app.events import Event, EventBus, JsonlTrace
 from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.delegation import DelegationClient
+from reachy_mini_conversation_app.task_manager import TaskManager
+from reachy_mini_conversation_app.task_backends import Rule, TasksConfig
 from reachy_mini_conversation_app.tools.delegate import Delegate
 from reachy_mini_conversation_app.tools.set_timer import SetTimer
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
@@ -443,12 +445,13 @@ class App:
         self.bus.subscribe(self.trace)
         self.timers = TimerScheduler(path / "timers.sqlite3", self.bus, clock=clock)
         self.delegation: DelegationClient | None = None
+        self.tasks_config: TasksConfig | None = None
         if backend is not None:
+            self.tasks_config = TasksConfig(backend.backends(), Rule("task-api"))
             self.delegation = DelegationClient(
                 path / "timers.sqlite3",
                 self.bus,
-                "http://backend.local",
-                backend.token,
+                backend.backends(),
                 transport=backend.transport,
                 retry_delays_s=(0.0, 0.01),
                 connect_budget_s=0.5,
@@ -459,7 +462,9 @@ class App:
     def handler(self) -> HuggingFaceRealtimeHandler:
         """Build a handler on the app's bus, as the console does on every backend restart."""
         deps = ToolDependencies(
-            reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=self.timers, delegation=self.delegation
+            reachy_mini=MagicMock(),
+            movement_manager=MagicMock(),
+            tasks=TaskManager(timers=self.timers, delegation=self.delegation, config=self.tasks_config),
         )
         return HuggingFaceRealtimeHandler(deps, events=self.bus)
 
@@ -1020,7 +1025,7 @@ def _close_app(app: App) -> None:
 
 @pytest.mark.asyncio
 async def test_delegated_answer_is_announced_once(delegating_app: App, backend: FakeDecisionBackend) -> None:
-    """The backend's answer is spoken once; the call's trace is requested, accepted, routed, done."""
+    """The backend's answer is spoken once; the call's trace is requested, accepted, routed (twice), done."""
     app = delegating_app
     handler = app.handler()
     server = ScriptedServer()
@@ -1041,7 +1046,33 @@ async def test_delegated_answer_is_announced_once(delegating_app: App, backend: 
     trace = app.traced()
     assert [
         e["kind"] for e in trace if e["correlation_id"] == "call-1" and e["kind"].startswith(("tool.", "task."))
-    ] == ["tool.requested", "tool.accepted", "task.routed", "task.done"]
+    ] == ["tool.requested", "tool.accepted", "task.routed", "task.routed", "task.done"]
+    _close_app(app)
+
+
+@pytest.mark.asyncio
+async def test_question_from_the_service_is_spoken_at_high_priority_and_leaves_the_request_running(
+    delegating_app: App, backend: FakeDecisionBackend
+) -> None:
+    """input_required is asked aloud under the call id, but hearing it does not close the request."""
+    app = delegating_app
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "delegate", "call-1", task="Book a table for tonight")
+    await _until(lambda: "call-1" in backend.tasks)
+    backend.emit("call-1", "input_required", request_id="q1", question="For how many people?", timeout_s=120)
+    await _play_announcement(server, app.events)
+    server.close()
+    await session
+
+    texts = _announcement_texts(server)
+    assert len(texts) == 1 and "For how many people?" in texts[0] and "answer_task" in texts[0]
+    queued = next(e for e in app.events if e.kind == "announce.queued")
+    assert (queued.priority, queued.correlation_id, queued.payload["task_id"]) == ("high", "call-1", "q1")
+    assert app.delegation is not None
+    delegation = app.delegation.get("call-1")
+    assert delegation is not None and (delegation.state, delegation.question) == ("running", "For how many people?")
     _close_app(app)
 
 
@@ -1217,7 +1248,7 @@ async def test_answer_to_a_request_asked_a_while_ago_recalls_the_question(
     _configure(monkeypatch)
     previous = App(tmp_path, clock=lambda: time.time() - 120, backend=backend)
     assert previous.delegation is not None
-    previous.delegation.submit("call-1", "What is the capital of Australia?", "en")
+    previous.delegation.submit("call-1", "What is the capital of Australia?", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks)
     previous.delegation.close()
     previous.trace.close()

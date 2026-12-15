@@ -197,6 +197,7 @@ DEFAULT_DELEGATE_STALE_AFTER_S = 300.0
 # Before the backend has a delegated request, how long posting it may take in all (attempts and waits); past it the
 # request fails as unreachable, so the user hears about it soon after the lead-in.
 DEFAULT_DELEGATE_CONNECT_BUDGET_S = 5.0
+TASKS_CONFIG_FILENAME = "tasks.toml"
 
 
 def _env_non_negative(name: str, default: float) -> float:
@@ -427,8 +428,10 @@ class Config:
     ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative("ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S)
     TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
-    DECISION_BACKEND_URL = os.getenv("DECISION_BACKEND_URL") or None
-    DECISION_BACKEND_TOKEN = os.getenv("DECISION_BACKEND_TOKEN") or None
+    # Without tasks.toml: one task-API backend; DECISION_BACKEND_* are the deprecated names of these.
+    TASK_API_URL = os.getenv("TASK_API_URL") or os.getenv("DECISION_BACKEND_URL") or None
+    TASK_API_TOKEN = os.getenv("TASK_API_TOKEN") or os.getenv("DECISION_BACKEND_TOKEN") or None
+    TASK_API_PROFILE = os.getenv("TASK_API_PROFILE") or None
     DELEGATE_STALE_AFTER_S = _env_non_negative("DELEGATE_STALE_AFTER_S", DEFAULT_DELEGATE_STALE_AFTER_S)
     DELEGATE_CONNECT_BUDGET_S = _env_non_negative("DELEGATE_CONNECT_BUDGET_S", DEFAULT_DELEGATE_CONNECT_BUDGET_S)
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
@@ -531,9 +534,16 @@ class Config:
 config = Config()
 
 
+def tasks_config_path() -> Path | None:
+    """Return where the task backends file is looked for: ``tasks.toml`` in the settings directory."""
+    return config.INSTANCE_PATH / TASKS_CONFIG_FILENAME if config.INSTANCE_PATH is not None else None
+
+
 def delegation_enabled() -> bool:
-    """Whether the delegate tool is offered: a decision backend is configured and the dispatcher announces."""
-    return bool(config.DECISION_BACKEND_URL) and config.ANNOUNCEMENT_DISPATCHER_ENABLED
+    """Whether the delegate tool is offered: tasks.toml or a task-API URL is set and the dispatcher announces."""
+    path = tasks_config_path()
+    configured = bool(config.TASK_API_URL) or (path is not None and path.is_file())
+    return configured and config.ANNOUNCEMENT_DISPATCHER_ENABLED
 
 
 def refresh_runtime_config_from_env() -> None:
@@ -572,8 +582,9 @@ def refresh_runtime_config_from_env() -> None:
     )
     config.TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     config.EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
-    config.DECISION_BACKEND_URL = os.getenv("DECISION_BACKEND_URL") or None
-    config.DECISION_BACKEND_TOKEN = os.getenv("DECISION_BACKEND_TOKEN") or None
+    config.TASK_API_URL = os.getenv("TASK_API_URL") or os.getenv("DECISION_BACKEND_URL") or None
+    config.TASK_API_TOKEN = os.getenv("TASK_API_TOKEN") or os.getenv("DECISION_BACKEND_TOKEN") or None
+    config.TASK_API_PROFILE = os.getenv("TASK_API_PROFILE") or None
     config.DELEGATE_STALE_AFTER_S = _env_non_negative("DELEGATE_STALE_AFTER_S", DEFAULT_DELEGATE_STALE_AFTER_S)
     config.DELEGATE_CONNECT_BUDGET_S = _env_non_negative(
         "DELEGATE_CONNECT_BUDGET_S", DEFAULT_DELEGATE_CONNECT_BUDGET_S

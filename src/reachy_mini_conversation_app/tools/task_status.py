@@ -58,7 +58,7 @@ def _describe_timer(timer: Timer, timers: TimerScheduler) -> Dict[str, Any]:
 
 
 def _describe_delegation(delegation: Delegation) -> Dict[str, Any]:
-    """Summarize one request handed to the decision backend in the shape of a background task."""
+    """Summarize one delegated request in the shape of a background task, with where it went and how it goes."""
     info: Dict[str, Any] = {
         "tool_id": delegation.task_id,
         "name": DELEGATE_TOOL_NAME,
@@ -66,6 +66,16 @@ def _describe_delegation(delegation: Delegation) -> Dict[str, Any]:
         "arguments": {"task": delegation.text},
         "elapsed_seconds": round(time.time() - delegation.created_at, 1),
     }
+    if delegation.task_backend:
+        info["backend"] = delegation.task_backend
+    if delegation.profile:
+        info["profile"] = delegation.profile
+    if delegation.task_class:
+        info["class"] = delegation.task_class
+    if delegation.milestones:
+        info["milestones"] = list(delegation.milestones)
+    if delegation.question:
+        info["waiting_for_answer"] = delegation.question
     if delegation.speakable:
         info["result"] = delegation.speakable
     if delegation.error:
@@ -104,14 +114,13 @@ class TaskStatus(Tool):
 
         logger.info(f"Tool call: tool_status tool_id={tool_id}")
 
-        timers = deps.timers
+        timers = deps.tasks.timers if deps.tasks is not None else None
         if tool_id:
-            timer = timers.get(tool_id) if timers is not None else None
-            if timers is not None and timer is not None:
-                return _describe_timer(timer, timers)
-            delegation = deps.delegation.get(tool_id) if deps.delegation is not None else None
-            if delegation is not None:
-                return _describe_delegation(delegation)
+            task = deps.tasks.get(tool_id) if deps.tasks is not None else None
+            if isinstance(task, Timer) and timers is not None:
+                return _describe_timer(task, timers)
+            if isinstance(task, Delegation):
+                return _describe_delegation(task)
             tool = tool_manager.get_tool(tool_id)
             if not tool:
                 return {"error": f"Tool {tool_id} not found."}
@@ -124,12 +133,11 @@ class TaskStatus(Tool):
         # Short tools finish within the turn that called them; only long-running results are worth recalling.
         # The manager forgets finished tasks after an hour.
         finished = [_describe(tool) for tool in tasks if tool.status != ToolState.RUNNING and tool.is_long_running]
-        if timers is not None:
-            for timer in timers.recent():
-                (running if timer.state == "scheduled" else finished).append(_describe_timer(timer, timers))
-        if deps.delegation is not None:
-            for delegation in deps.delegation.recent():
-                (running if delegation.state == "running" else finished).append(_describe_delegation(delegation))
+        for task in deps.tasks.recent() if deps.tasks is not None else []:
+            if isinstance(task, Timer) and timers is not None:
+                (running if task.state == "scheduled" else finished).append(_describe_timer(task, timers))
+            elif isinstance(task, Delegation):
+                (running if task.state == "running" else finished).append(_describe_delegation(task))
         if not running and not finished:
             return {
                 "status": "idle",

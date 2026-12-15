@@ -12,6 +12,7 @@ from reachy_mini_conversation_app.events import EventBus
 from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.task_view import MAX_DONE, TaskView
 from reachy_mini_conversation_app.delegation import DelegationClient
+from reachy_mini_conversation_app.task_manager import TaskManager
 
 
 class Clock:
@@ -72,7 +73,7 @@ def _only(view: TaskView) -> dict[str, Any]:
 def test_scheduled_timer_counts_down_then_its_announcement_is_cut_off_and_heard(bus: EventBus, clock: Clock) -> None:
     """With the scheduler: in progress with its due time, then queued, announcing, cut off and heard."""
     timers = TimerScheduler(":memory:", bus, clock=clock, monotonic=clock.monotonic)
-    view = TaskView(bus, timers=timers, clock=clock)
+    view = TaskView(bus, tasks=TaskManager(timers=timers), clock=clock)
     _call(bus, "call-1", "set_timer", {"seconds": 300, "label": "pasta"}, long_running=False)
     timer, _ = timers.schedule(300, "pasta", call_id="call-1")
 
@@ -185,22 +186,20 @@ async def _until(condition: Callable[[], bool], timeout: float = 3.0) -> None:
 
 
 def _client(path: Path | str, bus: EventBus, backend: FakeDecisionBackend) -> DelegationClient:
-    return DelegationClient(
-        path, bus, "http://backend.local", backend.token, transport=backend.transport, retry_delays_s=(0.0,)
-    )
+    return DelegationClient(path, bus, backend.backends(), transport=backend.transport, retry_delays_s=(0.0,))
 
 
 @pytest.mark.asyncio
 async def test_delegated_request_is_routed_reports_progress_then_its_answer_is_dropped_stale(tmp_path: Path) -> None:
-    """Sent, Routed with backend and target, the last progress message, the answer, then Dropped · stale."""
+    """Routed to its backend, then with the service's, the last progress message, the answer, Dropped · stale."""
     backend = FakeDecisionBackend()
     bus = EventBus()
     bus.bind_loop(asyncio.get_running_loop())
     client = _client(tmp_path / "timers.sqlite3", bus, backend)
-    view = TaskView(bus, delegation=client)
+    view = TaskView(bus, tasks=TaskManager(delegation=client))
     _call(bus, "call-1", "delegate", {"task": "Capital of Australia?"}, long_running=False)
-    client.submit("call-1", "Capital of Australia?", "en")
-    assert _only(view)["state"] == "sent"
+    client.submit("call-1", "Capital of Australia?", "en", backend="task-api")
+    assert (_only(view)["state"], _only(view)["task_backend"]) == ("routed", "task-api")
     await _until(lambda: "call-1" in backend.tasks)
 
     backend.emit("call-1", "routed", backend="stub", target="echo", reason="test")
@@ -242,7 +241,7 @@ def test_failed_or_withdrawn_request_keeps_its_outcome_through_the_announcement(
 def test_replaced_timer_is_dropped_as_superseded(bus: EventBus, clock: Clock) -> None:
     """The timer a correction replaces moves to Done as Dropped · superseded."""
     timers = TimerScheduler(":memory:", bus, clock=clock, monotonic=clock.monotonic)
-    view = TaskView(bus, timers=timers, clock=clock)
+    view = TaskView(bus, tasks=TaskManager(timers=timers), clock=clock)
     _call(bus, "call-1", "set_timer", {"seconds": 300, "label": "pasta"}, long_running=False)
     timers.schedule(300, "pasta", call_id="call-1")
     clock.advance(1)
@@ -271,7 +270,7 @@ async def test_an_app_restart_lists_the_tasks_the_stores_still_hold(tmp_path: Pa
     timers.fire_due()
     backend = FakeDecisionBackend()
     client = _client(path, bus, backend)
-    client.submit("call-4", "Capital of Australia?", "en")
+    client.submit("call-4", "Capital of Australia?", "en", backend="task-api")
     await _until(lambda: "call-4" in backend.tasks)
     backend.emit("call-4", "done", result={"speakable": "Canberra.", "details": None})
     await _until(lambda: (request := client.get("call-4")) is not None and request.state == "finished")
@@ -281,8 +280,10 @@ async def test_an_app_restart_lists_the_tasks_the_stores_still_hold(tmp_path: Pa
     restarted = EventBus(clock=clock.monotonic, wall_clock=clock)
     view = TaskView(
         restarted,
-        timers=TimerScheduler(path, restarted, clock=clock, monotonic=clock.monotonic),
-        delegation=_client(path, restarted, backend),
+        tasks=TaskManager(
+            timers=TimerScheduler(path, restarted, clock=clock, monotonic=clock.monotonic),
+            delegation=_client(path, restarted, backend),
+        ),
         clock=clock,
     )
 

@@ -2,6 +2,7 @@ import asyncio
 import logging
 from typing import Any
 
+from reachy_mini_conversation_app.task_manager import TimerRequest
 from reachy_mini_conversation_app.tools.core_tools import CURRENT_TOOL_CALL, Tool, ToolSpec, ToolDependencies
 
 
@@ -46,7 +47,7 @@ class SetTimer(Tool):
     def spec(self, deps: ToolDependencies | None = None) -> ToolSpec:
         """Offer ``replaces`` only when the app's scheduler keeps timers (announcement dispatcher on)."""
         spec = super().spec(deps)
-        if deps is not None and deps.timers is not None:
+        if deps is not None and deps.tasks is not None and deps.tasks.timers is not None:
             spec["description"] += _REPLACES_HINT
             spec["parameters"] = {
                 **self.parameters_schema,
@@ -56,7 +57,7 @@ class SetTimer(Tool):
 
     def runs_in_background(self, deps: ToolDependencies) -> bool:
         """With the app's timer scheduler, the timer is set at once and the scheduler reports when it rings."""
-        return deps.timers is None
+        return deps.tasks is None or deps.tasks.timers is None
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         """Set the timer in the app's scheduler, or sleep for the requested time and report it done."""
@@ -67,21 +68,24 @@ class SetTimer(Tool):
         if not 1 <= seconds <= _MAX_SECONDS:
             return {"error": f"seconds must be between 1 and {_MAX_SECONDS}"}
         label = str(kwargs.get("label") or "").strip()
-        if deps.timers is None:
+        if deps.tasks is None or deps.tasks.timers is None:
             logger.info("Tool call: set_timer seconds=%d label=%s", seconds, label)
             await asyncio.sleep(seconds)
             return {"done": True, "seconds": seconds, "label": label}
         replaces = str(kwargs.get("replaces") or "").strip() or None
         logger.info("Tool call: set_timer seconds=%d label=%s replaces=%s", seconds, label, replaces)
         call = CURRENT_TOOL_CALL.get()
-        timer, replaced = deps.timers.schedule(
-            seconds, label, call_id=call.id if call is not None else None, replaces=replaces
-        )
+        submitted = deps.tasks.submit(call.id if call is not None else None, TimerRequest(seconds, label, replaces))
         if call is not None:
             call.handed_off = True  # the scheduler publishes this call's task.done, cancelled or superseded
-        result: dict[str, Any] = {"status": "scheduled", "timer_id": timer.id, "seconds": seconds, "label": label}
-        if replaced is not None:
-            result["replaced"] = replaced.id
+        result: dict[str, Any] = {
+            "status": "scheduled",
+            "timer_id": submitted.task_id,
+            "seconds": seconds,
+            "label": label,
+        }
+        if submitted.replaced is not None:
+            result["replaced"] = submitted.replaced
         elif replaces is not None:
             result["note"] = f"No running timer matched {replaces!r}; this one was added."
         return result

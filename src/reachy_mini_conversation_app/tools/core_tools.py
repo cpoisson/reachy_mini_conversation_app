@@ -15,8 +15,7 @@ from dataclasses import field, dataclass
 
 from reachy_mini import ReachyMini
 from reachy_mini_conversation_app.config import config, delegation_enabled, list_tool_module_names
-from reachy_mini_conversation_app.timers import TimerScheduler
-from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, DelegationClient
+from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, ANSWER_TASK_TOOL_NAME
 from reachy_mini_conversation_app.mcp_client import McpClientError, McpToolTimeoutError, McpToolInvocationError
 from reachy_mini_conversation_app.tool_spaces import (
     build_remote_client,
@@ -24,6 +23,7 @@ from reachy_mini_conversation_app.tool_spaces import (
     explain_zerogpu_failure,
     read_installed_tool_spaces,
 )
+from reachy_mini_conversation_app.task_manager import TaskManager
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
 from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names, read_profile_tool_override
 from reachy_mini_conversation_app.tools.tool_constants import SystemTool
@@ -70,10 +70,9 @@ class ToolDependencies:
     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader
     pending_nfc_write: "dict[str, str] | None" = None  # {"code", "personality"} waiting for a blank tag
     recently_written_codes: "set[str]" = field(default_factory=set)  # written but not yet welcomed
-    # App-level timers, kept across backend restarts; set when the announcement dispatcher is on.
-    timers: TimerScheduler | None = None
-    # Decision backend client; set when DECISION_BACKEND_URL is set and the announcement dispatcher is on.
-    delegation: DelegationClient | None = None
+    # Creates the tasks set_timer and delegate start, on the app's timer scheduler or a task backend; kept across
+    # backend restarts. Its backends are set only with the announcement dispatcher on.
+    tasks: TaskManager | None = None
 
 
 class ToolSpec(TypedDict):
@@ -391,13 +390,14 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
         # No reader: the tool cannot run, so never offer it even if a profile lists it.
         tool_names.remove(ACCESSORY_PERSONALITY_TOOL_NAME)
 
-    # Offered by default while a decision backend is configured, unless the profile's tools were set explicitly;
-    # never without one, since it could not run.
+    # Offered by default while delegation is configured, unless the profile's tools were set explicitly; never
+    # without it, since it could not run. answer_task comes with delegate.
     if not delegation_enabled():
-        if DELEGATE_TOOL_NAME in tool_names:
-            tool_names.remove(DELEGATE_TOOL_NAME)
+        tool_names = [name for name in tool_names if name not in (DELEGATE_TOOL_NAME, ANSWER_TASK_TOOL_NAME)]
     elif DELEGATE_TOOL_NAME not in tool_names and read_profile_tool_override(profile, instance_path) is None:
         tool_names.append(DELEGATE_TOOL_NAME)
+    if DELEGATE_TOOL_NAME in tool_names and ANSWER_TASK_TOOL_NAME not in tool_names:
+        tool_names.append(ANSWER_TASK_TOOL_NAME)
 
     if config.AUTOLOAD_EXTERNAL_TOOLS:
         discovered_external_tools = list_tool_module_names(config.TOOLS_DIRECTORY)

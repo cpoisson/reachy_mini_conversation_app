@@ -5,6 +5,7 @@ import pytest
 
 from reachy_mini_conversation_app.events import EventBus
 from reachy_mini_conversation_app.timers import TimerScheduler
+from reachy_mini_conversation_app.task_manager import TaskManager
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.task_status import TaskStatus
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
@@ -108,7 +109,7 @@ async def test_task_status_lists_app_timers_running_and_finished() -> None:
     timers = TimerScheduler(":memory:", EventBus())
     old, _ = timers.schedule(120, "pasta")
     new, _ = timers.schedule(300, "pasta", replaces="pasta")
-    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=timers)
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), tasks=TaskManager(timers=timers))
     manager = MagicMock()
     manager.get_all_tools.return_value = []
     manager.get_tool.return_value = None

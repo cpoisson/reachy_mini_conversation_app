@@ -26,6 +26,8 @@ from reachy_mini_conversation_app.events import EventBus, JsonlTrace
 from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.task_view import TaskView
 from reachy_mini_conversation_app.delegation import DelegationClient
+from reachy_mini_conversation_app.task_manager import DECISIONS_FILENAME, TaskManager
+from reachy_mini_conversation_app.task_backends import TasksConfig, TasksConfigError, load_tasks_config
 
 
 if TYPE_CHECKING:
@@ -130,6 +132,7 @@ def run(
         HF_LOCAL_CONNECTION_MODE,
         config,
         set_instance_path,
+        tasks_config_path,
         set_custom_profile,
         get_hf_connection_selection,
         resolve_app_timeout_minutes,
@@ -207,6 +210,8 @@ def run(
         events.subscribe(event_trace)
     timers: TimerScheduler | None = None
     delegation: DelegationClient | None = None
+    tasks_config: TasksConfig | None = None
+    decisions_path: Path | None = None
     if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
         timers_path = Path(instance_path) / "timers.sqlite3" if instance_path is not None else ":memory:"
         try:
@@ -216,28 +221,33 @@ def run(
             timers_path = ":memory:"
             timers = TimerScheduler(timers_path, events)
         logger.info("Timers kept in %s", timers_path)
-        if config.DECISION_BACKEND_URL:
+        try:
+            tasks_config = load_tasks_config(tasks_config_path())
+        except TasksConfigError as e:
+            logger.error("Delegation is off: %s", e)
+            tasks_config = None
+        if tasks_config is not None:
+            # The decision journal sits next to the event trace, else in the settings directory.
+            if config.EVENT_TRACE_PATH:
+                decisions_path = Path(config.EVENT_TRACE_PATH).with_name(DECISIONS_FILENAME)
+            elif instance_path is not None:
+                decisions_path = Path(instance_path) / DECISIONS_FILENAME
+            stale_after_s, connect_budget_s = config.DELEGATE_STALE_AFTER_S, config.DELEGATE_CONNECT_BUDGET_S
+            backends = tasks_config.backends
             # Pending requests share the timers' file, so an app restart re-attaches to them.
-            backend = (config.DECISION_BACKEND_URL, config.DECISION_BACKEND_TOKEN)
             try:
                 delegation = DelegationClient(
-                    timers_path,
-                    events,
-                    *backend,
-                    stale_after_s=config.DELEGATE_STALE_AFTER_S,
-                    connect_budget_s=config.DELEGATE_CONNECT_BUDGET_S,
+                    timers_path, events, backends, stale_after_s=stale_after_s, connect_budget_s=connect_budget_s
                 )
             except sqlite3.Error as e:
                 logger.warning("Delegation store unusable (%s); requests will not survive an app restart", e)
                 delegation = DelegationClient(
-                    ":memory:",
-                    events,
-                    *backend,
-                    stale_after_s=config.DELEGATE_STALE_AFTER_S,
-                    connect_budget_s=config.DELEGATE_CONNECT_BUDGET_S,
+                    ":memory:", events, backends, stale_after_s=stale_after_s, connect_budget_s=connect_budget_s
                 )
-            # Read once: changing the URL or token takes an app restart.
-            logger.info("Delegating to the decision backend at %s", config.DECISION_BACKEND_URL)
+            # Read once: changing tasks.toml, the URL or the token takes an app restart.
+            logger.info("Task backends: %s; decision journal: %s", ", ".join(backends), decisions_path)
+    # Without the dispatcher it has no backend: set_timer and long tools run on the background tool manager.
+    tasks = TaskManager(timers=timers, delegation=delegation, config=tasks_config, decisions_path=decisions_path)
 
     deps = ToolDependencies(
         reachy_mini=robot,
@@ -245,8 +255,7 @@ def run(
         instance_path=instance_path,
         # --no-camera is a hard off; otherwise the persisted vision.* switch decides.
         camera_enabled=not args.no_camera and config.CAMERA_ENABLED,
-        timers=timers,
-        delegation=delegation,
+        tasks=tasks,
     )
 
     def build_handler() -> ConversationHandler:
@@ -299,7 +308,7 @@ def run(
         startup_accessory_personality=accessory_personality,
         tool_deps=deps,
         camera_forced_off=args.no_camera,
-        tasks=TaskView(events, timers=timers, delegation=delegation),
+        tasks=TaskView(events, tasks=tasks),
     )
 
     # The page is served immediately, so the API must be live before the slow startup work below.
