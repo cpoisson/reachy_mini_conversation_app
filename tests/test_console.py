@@ -23,6 +23,7 @@ from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.task_view import TaskView
 from reachy_mini_conversation_app.rfid_routes import RfidController
+from reachy_mini_conversation_app.task_manager import TaskManager
 from reachy_mini_conversation_app.profile_voices import read_profile_voice_override
 from reachy_mini_conversation_app.settings_store import read_settings
 from reachy_mini_conversation_app.startup_settings import (
@@ -1251,9 +1252,11 @@ def test_rpc_tasks_cancel_takes_the_task_cancel_path_on_the_stream_loop(
     timers = TimerScheduler(":memory:", bus)
     timer, _ = timers.schedule(300, "pasta", call_id="call-1")
     handler = MagicMock()
-    handler.deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=timers)
+    handler.deps = ToolDependencies(
+        reachy_mini=MagicMock(), movement_manager=MagicMock(), tasks=TaskManager(timers=timers)
+    )
     app = FastAPI()
-    stream = LocalStream(handler, _rpc_robot(), settings_app=app, tasks=TaskView(bus, timers=timers))
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app, tasks=TaskView(bus, tasks=handler.deps.tasks))
     stream._asyncio_loop = stream_loop  # type: ignore[assignment]
     stream._init_settings_ui_if_needed()
 

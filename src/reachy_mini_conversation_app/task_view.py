@@ -3,8 +3,8 @@
 A task is keyed by its correlation id (the tool call's id). It is in progress until its terminal ``task.*``
 event, then done; the ``announce.*`` events that follow set its outcome. Done tasks stay for an hour, at most
 ``MAX_DONE`` of them. The deletion of an unheard announcement's item from the conversation (``conv.item_*``)
-joins its task's timeline. The timers' and delegations' stores seed the tasks they still hold, so the list survives
-an app restart. Events arrive on the bus loop and snapshots are read from the /rpc thread, hence the lock.
+joins its task's timeline. The task manager seeds the timers and delegated requests its backends still hold, so
+the list survives an app restart; long tools the background tool manager runs are known from their events only. Events arrive on the bus loop and snapshots are read from the /rpc thread, hence the lock.
 """
 
 import time
@@ -15,9 +15,10 @@ from collections.abc import Callable
 
 from reachy_mini_conversation_app.events import Event, EventBus
 from reachy_mini_conversation_app.timers import SOURCE as TIMERS_SOURCE
-from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer, TimerScheduler
+from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer
 from reachy_mini_conversation_app.delegation import SOURCE as DELEGATE_SOURCE
-from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, Delegation, DelegationClient
+from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, Delegation
+from reachy_mini_conversation_app.task_manager import TaskManager
 
 
 TaskKind = Literal["timer", "delegate", "tool"]
@@ -48,7 +49,12 @@ class Task:
     due_at: float | None = None
     backend: str | None = None
     target: str | None = None
+    task_backend: str | None = None  # the backend a delegated request went to, and its profile
+    profile: str | None = None
+    task_class: str | None = None  # quick or long, as routed
     progress: str | None = None
+    milestone: str | None = None  # the last one
+    question: str | None = None  # waiting for the user's answer
     finished_at: float | None = None
     outcome: Outcome | None = None
     reason: str | None = None
@@ -63,11 +69,10 @@ class TaskView:
         self,
         bus: EventBus,
         *,
-        timers: TimerScheduler | None = None,
-        delegation: DelegationClient | None = None,
+        tasks: TaskManager | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        """Seed the tasks from the stores, then follow ``bus``."""
+        """Seed the tasks from the task manager's backends, then follow ``bus``."""
         self._clock = clock
         self._lock = threading.Lock()
         self._tasks: dict[str, Task] = {}
@@ -75,10 +80,8 @@ class TaskView:
         self._announcements: dict[str, str] = {}  # announcement item id -> correlation id
         # Called after each change, from the thread that published the event.
         self.on_change: Callable[[], None] | None = None
-        for delegation_row in reversed(delegation.recent() if delegation is not None else []):
-            self._add(_delegation_task(delegation_row))
-        for timer in reversed(timers.recent() if timers is not None else []):
-            self._add(_timer_task(timer))
+        for stored in reversed(tasks.recent() if tasks is not None else []):
+            self._add(_timer_task(stored) if isinstance(stored, Timer) else _delegation_task(stored))
         self._prune()
         bus.subscribe(self._on_event)
 
@@ -131,23 +134,38 @@ class TaskView:
             task.task_id = str(payload.get("timer_id") or task.task_id)
             task.label = str(payload.get("label") or task.label)
             task.due_at = _number(payload.get("due_at"))
-        elif kind == "task.routed":
+        elif kind in ("task.assigned", "task.routed"):
+            # The task manager's choice of backend, then the task-API service's routing.
             task.state = "routed"
-            task.backend = _text(payload.get("backend"))
-            task.target = _text(payload.get("target"))
+            if kind == "task.routed":
+                task.backend = _text(payload.get("backend")) or task.backend
+                task.target = _text(payload.get("target")) or task.target
+            task.task_backend = _text(payload.get("task_backend")) or task.task_backend
+            task.profile = _text(payload.get("profile")) or task.profile
+            task.task_class = _text(payload.get("class")) or task.task_class
         elif kind == "task.progress":
-            task.progress = _text(payload.get("message")) or task.progress
+            if payload.get("milestone"):
+                task.milestone = _text(payload.get("message")) or task.milestone
+            else:
+                task.progress = _text(payload.get("message")) or task.progress
+        elif kind == "task.input_required":
+            task.question = _text(payload.get("question"))
+        elif kind == "task.input_resolved":
+            task.question = None
         elif kind in ("task.done", "task.failed", "task.cancelled", "task.superseded"):
             if task.finished_at is not None:
                 return True
             task.finished_at = event.ts_wall
+            task.question = None
             self._finish(task, event)
             self._prune()
         elif kind == "task.withdrawn":
             superseded = payload.get("reason") == "superseded"
             task.outcome, task.reason = ("dropped", "superseded") if superseded else ("cancelled", None)
         elif kind.startswith("announce.") and task.finished_at is not None and task.outcome not in _FINAL_OUTCOMES:
-            self._announce(task, kind, payload)
+            # A delegated request's question is announced under its own id: it says nothing of the answer's fate.
+            if task.kind != "delegate" or payload.get("task_id") in (None, task.task_id):
+                self._announce(task, kind, payload)
         return True
 
     def _new_task(self, event: Event, correlation_id: str) -> Task | None:
@@ -265,7 +283,12 @@ def _delegation_task(delegation: Delegation) -> Task:
         label=delegation.text,
         task_id=delegation.task_id,
         started_at=delegation.created_at,
-        state="sent",
+        state="routed" if delegation.task_backend else "sent",
+        task_backend=delegation.task_backend,
+        profile=delegation.profile,
+        task_class=delegation.task_class,
+        milestone=delegation.milestones[-1] if delegation.milestones else None,
+        question=delegation.question,
     )
     if delegation.state == "running":
         return task

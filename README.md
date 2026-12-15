@@ -168,6 +168,48 @@ HF_REALTIME_WS_URL=ws://127.0.0.1:8765/v1/realtime
 
 In the web UI's Settings view, the Connection section lets you choose either the built-in server or a local `host:port` target. The UI writes `HF_REALTIME_CONNECTION_MODE` for you, and the local path writes `HF_REALTIME_WS_URL` with a default of `localhost:8765`.
 
+### Task backends
+
+With `ANNOUNCEMENT_DISPATCHER_ENABLED` on, tools that start a task (`set_timer`, `delegate`) hand it to the app's task manager, which creates the task and picks the backend that runs it. Timers run on the app's timer scheduler. Where a delegated request goes is set by `tasks.toml` in the app's settings directory, read at startup. Each `[[backends]]` entry has a `name` and a `type`: `local` answers with a fixed reply, `openai` asks an OpenAI-compatible chat completions endpoint for a short spoken answer (markdown, links and code stripped, at most three sentences), and `task-api` posts the request to a service speaking the task API and follows its events. A request goes to the first rule whose `kind` matches the one the model gave or whose `keywords` appear in its text, else to `default`. A correction goes where the request it corrects went. Tokens are read from the environment variable named by `token_env`, never from the file.
+
+```toml
+default = { backend = "gateway" }
+
+[[backends]]
+name = "gateway"
+type = "task-api"
+url = "http://agent-host.local:8780"
+token_env = "TASK_API_TOKEN"
+profile = "research"          # sent when the rule names no profile
+
+[[backends]]
+name = "quick"
+type = "openai"
+url = "https://router.huggingface.co/v1"   # POST {url}/chat/completions
+model = "<model id>"
+token_env = "HF_TOKEN"
+timeout_s = 30
+
+[[backends]]
+name = "no-code"
+type = "local"
+reply = "I can't work on code from here."
+
+[[rules]]
+kind = "coding"               # question, research, coding or other
+backend = "gateway"
+profile = "coding"
+repo = "<repository>"         # optional: one of the profile's allowed repositories
+
+[[rules]]
+keywords = ["weather", "météo"]   # whole words, any case
+backend = "quick"
+```
+
+Without the file, `TASK_API_URL`, `TASK_API_TOKEN` and `TASK_API_PROFILE` make a single `task-api` backend; `DECISION_BACKEND_URL` and `DECISION_BACKEND_TOKEN` still work as deprecated names. A file that cannot be read turns delegation off, with the reason in the log. Each choice (request, `kind`, backend, profile, repo, reason, class when known) and each delegated request's outcome (class, outcome, failure) are appended to `task_decisions.jsonl`, next to `EVENT_TRACE_PATH` when it is set, else in the settings directory.
+
+A task-API service can report milestones, kept with the request (the last three) and shown by `task_status` and the Tasks panel, never spoken. It can ask the user a question: the robot asks it at the next quiet moment (again after a backend restart) and passes the answer back with `answer_task`; a question answered elsewhere, replaced by a newer one or outlived by its task is not asked, and an answer to one is reported as such. A task it routes as `long` has no deadline on the robot and is followed through an outage of the service, retried every minute; its answer is worth announcing for `DELEGATE_STALE_AFTER_S` after it arrives, and recalls what was asked. A stream that ends without a result (the service restarting) is resumed. After an app restart, tasks the service still runs for this robot that its store lost are adopted again. A rule sending to a `task-api` backend with no profile, from the rule or the backend, is warned about at load: the service uses its default profile. Unknown keys in the file are refused. Long tools the background tool manager runs stay there; the Tasks panel follows them from their events.
+
 ## Running the app
 
 Activate your virtual environment, then launch:
@@ -223,7 +265,8 @@ Every bundled profile enables `head_tracking` by default; users can still disabl
 | `robot_status` | Read one status topic: `name`, `software` (version, update available), `wifi` (IP address, network), `account` (Hugging Face sign-in), `imu` (which way the head is tilted, motion, temperature), `apps` (installed apps). | Core install only. Uses the daemon REST API. The update check and the Wi-Fi network details are wireless-version only; the IP address is reported on any robot. |
 | `get_time` | Report the current date and time for a timezone or the user's local time, or the difference between two timezones. | Core install only. Explicit timezone queries work offline. An empty timezone honors an explicit process timezone (`TZ`); otherwise, it estimates the local timezone once per session through [ipwho.is](https://ipwho.is). Lookup failure returns host time with a warning and retries after one minute. |
 | `set_timer` | Start a timer (up to one hour) that runs in the background; the robot says when it ends and what it was for. | Core install only. A small example of a `long_running` tool. With `ANNOUNCEMENT_DISPATCHER_ENABLED`, timers are kept by the app in `timers.sqlite3` in its settings directory, survive a backend or app restart, and can be replaced ("make it 5 minutes instead"). |
-| `delegate` | Hand a request no other tool covers to a separate decision backend; the robot says a short lead-in, keeps talking, and says the answer when it arrives. | Offered when `DECISION_BACKEND_URL` is set and `ANNOUNCEMENT_DISPATCHER_ENABLED` is on, unless the profile's tools were set explicitly without it. The request and the last few conversation turns are sent to that backend. Requests are kept in `timers.sqlite3`, followed again after a backend or app restart, listed and cancelled by `task_status` and `task_cancel`, and dropped once `DELEGATE_STALE_AFTER_S` (default 300) old. An unreachable backend is reported within `DELEGATE_CONNECT_BUDGET_S` (default 5). A correction replaces a pending request. |
+| `delegate` | Hand a request neither the robot nor its other tools can handle to a task backend; the robot says a short lead-in, keeps talking, and says the answer when it arrives. | Offered when `tasks.toml` or `TASK_API_URL` is set (see [Task backends](#task-backends)) and `ANNOUNCEMENT_DISPATCHER_ENABLED` is on, unless the profile's tools were set explicitly without it. An optional `kind` (question, research, coding, other) helps routing. A task-API backend also gets the last few conversation turns. Requests are kept in `timers.sqlite3`, followed again after a backend or app restart, listed and cancelled by `task_status` and `task_cancel`, and dropped once `DELEGATE_STALE_AFTER_S` (default 300) old, unless the service routes them as long. An unreachable backend is reported within `DELEGATE_CONNECT_BUDGET_S` (default 5). A correction replaces a pending request. |
+| `answer_task` | Pass the user's answer to a question a delegated request asked. | Offered with `delegate`. `task_id` may be left out when one question is waiting. |
 | `pollen_robotics_reachy_mini_search_tool__search_web` | Search the web and return a short list of results. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-search-tool`. |
 | `pollen_robotics_reachy_mini_weather_tool__get_weather` | Report today's weather for a place: current conditions, high and low temperature, and rain chance. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-weather-tool`. |
 | `pollen_robotics_reachy_mini_knowledge_tool__get_info` | Read the official overview, capabilities, versions, and prices for a Pollen Robotics product or the company. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-knowledge-tool`. |

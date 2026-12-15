@@ -4,7 +4,7 @@ It follows conversation state from the event bus (user speech, open user turn, a
 estimated playback end) and sends a queued announcement only once the user is silent, their last
 turn has been answered, no response is active and playback has ended plus a quiet gap. The gap is
 longer while a conversation is going on. Each item is rechecked just before sending (its task
-cancelled or superseded, its result withdrawn, or expired). Its response is recognised by the
+cancelled or superseded, its result withdrawn, expired, or no longer valid). Its response is recognised by the
 announcement id it carries; if that response is cancelled or fails, or its playback is interrupted,
 the item is queued again. A cut-off spends a retry only once the user heard a second or so of it;
 cut sooner, its input is taken back out of the conversation, so the model does not know what the
@@ -72,6 +72,7 @@ class Announcement:
     text: str
     correlation_id: str | None = None  # the tool call's id
     render: Callable[[], str] | None = None  # rebuilds ``text`` just before it is sent
+    valid: Callable[[], bool] | None = None  # False once there is nothing left to say: dropped before sending
     task_id: str | None = None
     mode: InjectMode = "speak"
     priority: Priority = "normal"  # high and urgent are never dropped for retries
@@ -179,11 +180,13 @@ class AnnouncementDispatcher:
         priority: Priority = "normal",
         expires_at: float | None = None,
         render: Callable[[], str] | None = None,
+        valid: Callable[[], bool] | None = None,
     ) -> Announcement:
         """Queue ``text``; it is sent by the next :meth:`pump` that finds the conversation quiet.
 
         ``render``, if given, rebuilds the text at each send (a timer says how late it is then). An item
-        already past ``expires_at`` is dropped at once as ``stale``.
+        already past ``expires_at`` is dropped at once as ``stale``. ``valid``, if given, is asked before each send:
+        once it answers False the item is dropped (reason ``invalid``).
         """
         if task_id is None:
             task_id = next((task for task, call in self._task_ids.items() if call == correlation_id), None)
@@ -191,6 +194,7 @@ class AnnouncementDispatcher:
             text=text,
             correlation_id=correlation_id,
             render=render,
+            valid=valid,
             task_id=task_id,
             mode=mode,
             priority=priority,
@@ -323,6 +327,8 @@ class AnnouncementDispatcher:
                 self._publish("announce.dropped", item, reason=self._closed_ids[item.correlation_id])
             elif item.expires_at is not None and now >= item.expires_at:
                 self._publish("announce.dropped", item, reason="expired")
+            elif item.valid is not None and not item.valid():
+                self._publish("announce.dropped", item, reason="invalid")
             else:
                 kept.append(item)
         self._queue = kept

@@ -44,7 +44,7 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.events import Event, EventBus
 from reachy_mini_conversation_app.timers import SOURCE as TIMERS_SOURCE
-from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer
+from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer, TimerScheduler
 from reachy_mini_conversation_app.prompts import (
     get_session_voice,
     get_session_language,
@@ -60,7 +60,7 @@ from reachy_mini_conversation_app.gestures import (
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
 from reachy_mini_conversation_app.delegation import SOURCE as DELEGATE_SOURCE
-from reachy_mini_conversation_app.delegation import Delegation
+from reachy_mini_conversation_app.delegation import Delegation, DelegationClient
 from reachy_mini_conversation_app.dispatcher import InjectMode, InjectOutcome, AnnouncementDispatcher
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
@@ -199,6 +199,14 @@ def _delegation_announcement_text(delegation: Delegation, asked_s_ago: float) ->
     return f"{request} failed: {reason}. Tell the user in one sentence."
 
 
+def _question_announcement_text(delegation: Delegation, question: str) -> str:
+    """Tell the model to ask the user what the service asks about a delegated request."""
+    return (
+        f"About the request {delegation.text!r}, your backend assistant asks the user: {question} Ask the user "
+        "briefly, then pass their answer with answer_task."
+    )
+
+
 def _native_rate_audio_pcm() -> HFNativeRateAudioPCM:
     """Return the Hugging Face native-rate PCM config."""
     return {"type": "audio/pcm", "rate": None}
@@ -311,17 +319,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 heard_after_s=config.ANNOUNCEMENT_HEARD_MS / 1000,
                 turn_timeout_s=config.ANNOUNCEMENT_TURN_TIMEOUT_S,
             )
-            if deps.timers is not None:
+            if self._timers is not None:
                 self._unsubscribe_timers = self.events.subscribe(self._on_timer_done, {"task.done"})
                 # Rang while no handler could announce them: during a backend restart, or before an app restart.
-                for timer in deps.timers.unannounced():
+                for timer in self._timers.unannounced():
                     self._announce_timer(timer)
-            if deps.delegation is not None:
+            if self._delegation is not None:
                 self._unsubscribe_delegation = self.events.subscribe(
-                    self._on_delegation_finished, {"task.done", "task.failed"}
+                    self._on_delegation_event, {"task.done", "task.failed", "task.input_required"}
                 )
-                for delegation in deps.delegation.unannounced():
+                for delegation in self._delegation.unannounced():
                     self._announce_delegation(delegation)
+                # Asked while no handler could say it, or cut by the previous handler's close.
+                for delegation in self._delegation.pending_questions():
+                    self._announce_question(delegation)
         # Why the current session ends: restart, shutdown, or connection_lost when nobody asked.
         self._session_close_reason: str | None = None
         self._session_close_cause: str | None = None
@@ -1129,8 +1140,16 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     self._explicit_response_pending = False
             return result
 
+    @property
+    def _timers(self) -> TimerScheduler | None:
+        return self.deps.tasks.timers if self.deps.tasks is not None else None
+
+    @property
+    def _delegation(self) -> DelegationClient | None:
+        return self.deps.tasks.delegation if self.deps.tasks is not None else None
+
     def _on_timer_done(self, event: Event) -> None:
-        timers = self.deps.timers
+        timers = self._timers
         if event.source != TIMERS_SOURCE or timers is None:
             return
         timer = timers.get(str(event.payload.get("task_id")))
@@ -1139,7 +1158,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     def _announce_timer(self, timer: Timer) -> None:
         """Queue a timer's announcement; past ``TIMER_STALE_AFTER_S`` after its due time it is dropped as stale."""
-        timers = self.deps.timers
+        timers = self._timers
         if self.dispatcher is None or timers is None:
             return
         late_s = timers.seconds_past_due(timer)
@@ -1154,17 +1173,44 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": json.dumps(timer.result())}))
 
-    def _on_delegation_finished(self, event: Event) -> None:
-        delegations = self.deps.delegation
+    def _on_delegation_event(self, event: Event) -> None:
+        delegations = self._delegation
         if event.source != DELEGATE_SOURCE or delegations is None or event.correlation_id is None:
             return
         delegation = delegations.get(event.correlation_id)
-        if delegation is not None:
+        if delegation is None:
+            return
+        if event.kind == "task.input_required":
+            timeout_s = event.payload.get("timeout_s")
+            self._announce_question(delegation, timeout_s if isinstance(timeout_s, (int, float)) else None)
+        else:
             self._announce_delegation(delegation)
+
+    def _announce_question(self, delegation: Delegation, timeout_s: float | None = None) -> None:
+        """Ask the user what the service asks about a running request, high priority, while it waits for that answer."""
+        delegations = self._delegation
+        request_id = delegation.question_id
+        if self.dispatcher is None or delegations is None or delegation.question is None or request_id is None:
+            return
+        timeout_s = timeout_s or config.DELEGATE_STALE_AFTER_S
+
+        def waiting() -> bool:
+            current = delegations.get(delegation.task_id)
+            return current is not None and current.state == "running" and current.question_id == request_id
+
+        self.dispatcher.enqueue(
+            _question_announcement_text(delegation, delegation.question),
+            correlation_id=delegation.task_id,
+            # Its own id: the question's announcement does not close the request.
+            task_id=request_id,
+            priority="high",
+            expires_at=self.events.clock() + timeout_s if timeout_s else None,
+            valid=waiting,
+        )
 
     def _announce_delegation(self, delegation: Delegation) -> None:
         """Queue what came of a delegated request, under its call id, until it goes stale."""
-        delegations = self.deps.delegation
+        delegations = self._delegation
         if self.dispatcher is None or delegations is None:
             return
         remaining = delegations.seconds_until_stale(delegation)
@@ -1654,10 +1700,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             playback_watch_task: asyncio.Task[None] | None = None
             try:
                 self.events.bind_loop(asyncio.get_running_loop())
-                if self.deps.timers is not None:
-                    self.deps.timers.start()
-                if self.deps.delegation is not None:
-                    self.deps.delegation.start()
+                if self.deps.tasks is not None:
+                    self.deps.tasks.start()
                 # Start the background tool manager
                 self.tool_manager.start_up(tool_callbacks=[self._handle_tool_result])
 
@@ -1812,8 +1856,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
-                        if self.deps.delegation is not None:
-                            self.deps.delegation.note_turn("user", transcript)
+                        if self._delegation is not None:
+                            self._delegation.note_turn("user", transcript)
                         self._turn_had_reaction = False
                         self._play_gesture(transcript, "react")
 
@@ -1837,9 +1881,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             AdditionalOutputs({"role": "assistant", "content": event.transcript})
                         )
                         self._emit_transcript("assistant", event.transcript or "", True)
-                        if self.deps.delegation is not None:
-                            self.deps.delegation.note_turn("assistant", event.transcript or "")
-                        timers = self.deps.timers
+                        if self._delegation is not None:
+                            self._delegation.note_turn("assistant", event.transcript or "")
+                        timers = self._timers
                         transcript = (event.transcript or "").casefold()
                         if (
                             self.dispatcher is not None

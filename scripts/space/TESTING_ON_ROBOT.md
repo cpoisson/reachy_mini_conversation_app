@@ -124,10 +124,10 @@ For a run without Inference Providers, add `--backend stub` (echo after `--stub-
 On the robot, point the app at it (replace `<mac-hostname>` and `<token>`), restart the app, and check:
 
 ```bash
-ssh pollen@reachy-mini.local 'f=~/.config/reachy_mini/reasoner_experiment/.env; touch $f; sed -i "/^DECISION_BACKEND_/d" $f; printf "DECISION_BACKEND_URL=http://<mac-hostname>.local:8780\nDECISION_BACKEND_TOKEN=<token>\n" >> $f'
+ssh pollen@reachy-mini.local 'f=~/.config/reachy_mini/reasoner_experiment/.env; touch $f; sed -i "/^DECISION_BACKEND_/d;/^TASK_API_/d" $f; printf "TASK_API_URL=http://<mac-hostname>.local:8780\nTASK_API_TOKEN=<token>\n" >> $f'
 curl -X POST http://reachy-mini.local:8000/api/apps/restart-current-app
 ssh pollen@reachy-mini.local 'curl -s -H "Authorization: Bearer <token>" http://<mac-hostname>.local:8780/health'
-ssh pollen@reachy-mini.local 'journalctl -u reachy-mini-daemon --since "5 min ago" | grep -E "Delegating to the decision backend|delegate"'
+ssh pollen@reachy-mini.local 'journalctl -u reachy-mini-daemon --since "5 min ago" | grep -E "Delegating to|delegate"'
 ```
 
 The request and the last few turns of the conversation are sent to the backend. `DELEGATE_STALE_AFTER_S`
@@ -136,10 +136,58 @@ tool is not offered.
 
 | Step | What you do | Expected |
 |---|---|---|
-| a | "Résume-moi les nouveautés de speech-to-speech." Then stay silent. | A short lead-in ("je regarde"), then, once the backend answers (a few seconds with Inference Providers), the answer in French, in one to three sentences. The inference backend has no web access: the flow is under test, not the content. Trace, under the `delegate` call id: `tool.requested`, `tool.accepted`, `task.routed`, `task.done`, then `announce.queued`, `announce.sent`, `announce.heard`. |
+| a | "Résume-moi les nouveautés de speech-to-speech." Then stay silent. | A short lead-in ("je regarde"), then, once the backend answers (a few seconds with Inference Providers), the answer in French, in one to three sentences. The inference backend has no web access: the flow is under test, not the content. Trace, under the `delegate` call id: `tool.requested`, `tool.accepted`, `task.routed` (the robot's route, then the backend's), `task.done`, then `announce.queued`, `announce.sent`, `announce.heard`. |
 | b | Same question, then right after the lead-in change subject ("au fait, quelle heure est-il ?") and keep talking a little. | The robot answers the new question; the delegated answer comes after, once you are silent and that reply has played, after the quiet gap. It never starts over you. Kept talking for more than 5 minutes after the question: it is dropped (`announce.dropped` with `reason: "expired"`). |
 | c | Ask, then before the answer rephrase: "non, plutôt les nouveautés de Reachy Mini." | Only the second answer is spoken. Trace: the first call ends with `task.superseded` (`by` the second call id), the second with `task.done`. If the first answer had already arrived but was not spoken: `task.withdrawn` and `announce.dropped` with `reason: "superseded"`. |
 | d | Stop the backend (Ctrl-C), then ask. | The lead-in, then within about 5 s one sentence saying the robot could not reach its backend. Trace: `task.failed` with `failure: "unreachable"`. A backend stopped while it works on a request ends it with its own note, said in one sentence; a backend killed (`kill -9`) and restarted gives "lost" (`failure: "lost"`). |
 
 Ask "qu'est-ce qui tourne en ce moment ?" while a request runs: `task_status` lists it. "Laisse tomber" cancels
 it (`task_cancel`): nothing is announced, even if the answer had already arrived.
+
+## Task backends
+
+Builds from #18 on. `tasks.toml` in the settings directory replaces `TASK_API_URL` (format in the README,
+"Task backends"). A small file to try the three backend types, with the backend above as the task API and
+an OpenAI-compatible endpoint for quick questions (replace the placeholders; tokens go in the `.env`):
+
+```toml
+default = { backend = "gateway" }
+
+[[backends]]
+name = "gateway"
+type = "task-api"
+url = "http://<mac-hostname>.local:8780"
+token_env = "TASK_API_TOKEN"
+profile = "research"
+
+[[backends]]
+name = "quick"
+type = "openai"
+url = "https://router.huggingface.co/v1"
+model = "<model id>"
+token_env = "HF_TOKEN"
+
+[[backends]]
+name = "no-code"
+type = "local"
+reply = "I can't work on code from here."
+
+[[rules]]
+kind = "question"
+backend = "quick"
+
+[[rules]]
+keywords = ["code", "bug"]
+backend = "no-code"
+```
+
+Copy it to `~/.config/reachy_mini/reasoner_experiment/tasks.toml`, restart the app, and check the log line
+`Task backends: gateway, quick, no-code`. Each choice is in `task_decisions.jsonl`, next to `events.jsonl`.
+
+| Step | What you do | Expected |
+|---|---|---|
+| e | "Quelle est la capitale du Pérou ?" (a question the robot may delegate). | If delegated with `kind: question`, the answer comes from `quick` within a few seconds. `task_decisions.jsonl`: `reason: "kind:question"`, then an outcome line. Trace: `task.assigned` with `type: "openai"`, no `task.routed`. The model may also answer itself: the tool is for what it cannot do. |
+| f | "Il y a un bug dans mon code, tu peux regarder ?" | The fixed reply of `no-code`, said in the robot's words. `task_decisions.jsonl`: `reason: "keyword:bug"` (or `kind:coding`, which has no rule here: the default). |
+| g | Anything delegated with the backend on its default rule. | Tasks panel: the row shows `gateway · research`. A backend that reports milestones shows the last one under the row; `task_status` lists the last three. Nothing is spoken for them. |
+| h | A backend task that asks a question (`input_required`). | The robot asks it at the next quiet moment; your answer goes back through `answer_task`, the backend's `POST /tasks/{id}/input` gets it, and the panel's "Asks:" line goes away. Answered first in the agent's own terminal: the queued question is not asked (`announce.dropped` with `reason: "invalid"` after `task.input_resolved`), or, if you answer anyway, the robot says it was already answered. |
+| i | Stop the backend while a long task runs; start it again a few minutes later. | No failure spoken: the robot retries every minute, the stream resumes and the task ends normally. |

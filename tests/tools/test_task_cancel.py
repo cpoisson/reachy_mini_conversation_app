@@ -4,6 +4,7 @@ import pytest
 
 from reachy_mini_conversation_app.events import EventBus
 from reachy_mini_conversation_app.timers import TimerScheduler
+from reachy_mini_conversation_app.task_manager import TaskManager
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.task_cancel import TaskCancel
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
@@ -79,7 +80,7 @@ async def test_task_cancel_cancels_an_app_timer_by_id_or_label() -> None:
     timers = TimerScheduler(":memory:", EventBus())
     pasta, _ = timers.schedule(120, "pasta")
     tea, _ = timers.schedule(60, "tea")
-    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=timers)
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), tasks=TaskManager(timers=timers))
 
     by_id = await TaskCancel()(deps, tool_id=pasta.id, tool_manager=MagicMock())
     by_label = await TaskCancel()(deps, tool_id="Tea", tool_manager=MagicMock())

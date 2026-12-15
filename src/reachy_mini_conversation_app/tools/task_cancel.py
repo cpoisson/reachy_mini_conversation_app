@@ -3,6 +3,8 @@
 import logging
 from typing import TYPE_CHECKING, Any, Dict
 
+from reachy_mini_conversation_app.timers import Timer
+from reachy_mini_conversation_app.delegation import Delegation
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
 
@@ -47,27 +49,23 @@ class TaskCancel(Tool):
         if not tool_id:
             return {"error": "Tool ID is required."}
 
-        if deps.timers is not None:
-            active = deps.timers.find_active(tool_id)
-            timer = deps.timers.cancel(active.id) if active is not None else deps.timers.get(tool_id)
-            if timer is not None:
-                if timer.state != "scheduled":
-                    return {
-                        "status": timer.state,
-                        "message": f"Timer {timer.id} is not running (status: {timer.state}).",
-                        "tool_id": timer.id,
-                    }
+        task, cancelled = deps.tasks.cancel(tool_id) if deps.tasks is not None else (None, False)
+        if isinstance(task, Timer):
+            if not cancelled:
                 return {
-                    "status": "cancelled",
-                    "message": f"Timer '{timer.label or timer.id}' has been cancelled.",
-                    "tool_id": timer.id,
-                    "tool_name": "set_timer",
+                    "status": task.state,
+                    "message": f"Timer {task.id} is not running (status: {task.state}).",
+                    "tool_id": task.id,
                 }
-
-        delegation = deps.delegation.get(tool_id) if deps.delegation is not None else None
-        if deps.delegation is not None and delegation is not None:
-            if deps.delegation.cancel(tool_id) is None:
-                status = delegation.outcome or delegation.state
+            return {
+                "status": "cancelled",
+                "message": f"Timer '{task.label or task.id}' has been cancelled.",
+                "tool_id": task.id,
+                "tool_name": "set_timer",
+            }
+        if isinstance(task, Delegation):
+            if not cancelled:
+                status = task.outcome or task.state
                 return {
                     "status": status,
                     "message": f"Request {tool_id} is not running (status: {status}).",
@@ -75,7 +73,7 @@ class TaskCancel(Tool):
                 }
             return {
                 "status": "cancelled",
-                "message": f"Request '{delegation.text}' has been cancelled.",
+                "message": f"Request '{task.text}' has been cancelled.",
                 "tool_id": tool_id,
                 "tool_name": "delegate",
             }

@@ -140,6 +140,7 @@ export function createTasksPanel({ toggle, count, signal }) {
       !running && task.kind === "delegate" && task.result
         ? h("p", { class: "tasks-row__result" }, task.result)
         : null,
+      running && task.question ? h("p", { class: "tasks-row__result" }, `Asks: ${task.question}`) : null,
       open && task.timeline.length
         ? h(
             "ol",
@@ -159,10 +160,14 @@ export function createTasksPanel({ toggle, count, signal }) {
         h("span", {}, clock(task.due_at)),
       ];
     }
+    // Where a delegated request went: its task backend and profile, else what the service reported.
+    const where = task.task_backend ? [task.task_backend, task.profile] : [task.backend, task.target];
+    const progress = task.milestone || task.progress;
     return [
-      task.backend ? h("span", {}, [task.backend, task.target].filter(Boolean).join(" · ")) : null,
+      where[0] ? h("span", {}, where.filter(Boolean).join(" · ")) : null,
+      task.task_class === "long" ? h("span", {}, "long") : null,
       h("strong", { class: "tasks-row__clock", dataset: { elapsed: task.started_at } }),
-      task.progress ? h("span", { class: "tasks-row__progress" }, task.progress) : null,
+      progress ? h("span", { class: "tasks-row__progress" }, progress) : null,
     ];
   }
 
