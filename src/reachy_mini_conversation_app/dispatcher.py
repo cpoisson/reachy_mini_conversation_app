@@ -1,0 +1,361 @@
+"""Announcement dispatcher: the one place that decides when the robot speaks on its own.
+
+It follows conversation state from the event bus (user speech, open user turn, active response,
+estimated playback end) and sends a queued announcement only once the user is silent, their last
+turn has been answered, no response is active and playback has ended plus a quiet gap. Each item
+is rechecked just before sending (its task cancelled or superseded, or expired). Its response is
+recognised by the announcement id it carries; if that response is cancelled or fails, or its
+playback is interrupted, the item is queued again.
+"""
+
+import uuid
+import asyncio
+import logging
+from enum import Enum
+from typing import Literal
+from collections import OrderedDict
+from dataclasses import field, dataclass
+from collections.abc import Callable, Awaitable
+
+from reachy_mini_conversation_app.events import PRIORITY_RANK, Event, EventBus, Priority
+
+
+logger = logging.getLogger(__name__)
+
+InjectMode = Literal["context", "speak"]
+# created: the server started the response; rejected: it refused the create; gave_up: no answer in time;
+# busy: the handler could not create a response right now; added: a context item was added.
+InjectStatus = Literal["created", "rejected", "gave_up", "busy", "added"]
+
+
+@dataclass(frozen=True)
+class InjectOutcome:
+    """What became of one injection."""
+
+    status: InjectStatus
+    response_id: str | None = None
+    reason: str | None = None
+
+
+# (text, mode, announcement id) -> outcome; the id comes back on the response it creates.
+Inject = Callable[[str, InjectMode, str], Awaitable[InjectOutcome]]
+
+SOURCE = "dispatcher"
+DEFAULT_QUIET_GAP_S = 0.6
+DEFAULT_MAX_RETRIES = 2
+# A turn the server never answers (no response, no empty transcript) stops blocking after this long,
+# counted from the end of the user's speech.
+DEFAULT_TURN_TIMEOUT_S = 10.0
+_POLL_INTERVAL_S = 0.1
+_MAX_CLOSED_IDS = 512
+
+
+@dataclass
+class Announcement:
+    """Something to tell the user, tied to the tool call and task it reports on."""
+
+    text: str
+    correlation_id: str | None = None  # the tool call's id
+    task_id: str | None = None
+    mode: InjectMode = "speak"
+    priority: Priority = "normal"
+    expires_at: float | None = None
+    attempts: int = 0
+    enqueued_at: float = 0.0
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+class _Phase(Enum):
+    SENT = "sent"  # create sent, waiting for the server to accept it
+    SPEAKING = "speaking"  # its response is being generated
+    PLAYING = "playing"  # response done, audio still playing
+
+
+class AnnouncementDispatcher:
+    """Queue announcements and send each one when the robot can speak without talking over anyone."""
+
+    def __init__(
+        self,
+        bus: EventBus,
+        inject: Inject,
+        *,
+        can_create: Callable[[], bool] = lambda: True,
+        quiet_gap_s: float = DEFAULT_QUIET_GAP_S,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        turn_timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
+    ) -> None:
+        """Follow ``bus``; ``can_create`` reports whether the handler has no response request of its own pending."""
+        self._bus = bus
+        self._clock = bus.clock
+        self._inject = inject
+        self._can_create = can_create
+        self.quiet_gap_s = quiet_gap_s
+        self.max_retries = max_retries
+        self.turn_timeout_s = turn_timeout_s
+
+        self._queue: list[Announcement] = []
+        self._in_flight: Announcement | None = None
+        self._phase = _Phase.SENT
+        self._in_flight_response_id: str | None = None
+
+        self._user_speaking = False
+        self._turn_open = False
+        self._active_response_id: str | None = None
+        self._response_active = False
+        self._quiet_since = float("-inf")
+        self._playback_until = 0.0
+        self._task_ids: OrderedDict[str, str] = OrderedDict()  # task id -> call id, from tool.accepted
+        self._closed_ids: OrderedDict[str, None] = OrderedDict()  # call ids whose task was cancelled or replaced
+        self._wake = asyncio.Event()
+
+        bus.subscribe(
+            self._on_event,
+            {
+                "conv.user_speaking",
+                "conv.turn",
+                "conv.response",
+                "conv.playback",
+                "tool.accepted",
+                "task.cancelled",
+                "task.superseded",
+            },
+        )
+
+    @property
+    def pending(self) -> list[Announcement]:
+        """Announcements waiting to be sent, next first."""
+        return list(self._queue)
+
+    def enqueue(
+        self,
+        text: str,
+        *,
+        correlation_id: str | None = None,
+        mode: InjectMode = "speak",
+        priority: Priority = "normal",
+        expires_at: float | None = None,
+    ) -> Announcement:
+        """Queue ``text``; it is sent by the next :meth:`pump` that finds the conversation quiet."""
+        task_id = next((task for task, call in self._task_ids.items() if call == correlation_id), None)
+        item = Announcement(
+            text=text,
+            correlation_id=correlation_id,
+            task_id=task_id,
+            mode=mode,
+            priority=priority,
+            expires_at=expires_at,
+            enqueued_at=self._clock(),
+        )
+        self._publish("announce.queued", item, text=text)
+        if correlation_id is not None and correlation_id in self._closed_ids:
+            self._publish("announce.dropped", item, reason="cancelled")
+            return item
+        self._queue_item(item)
+        self._wake.set()
+        return item
+
+    async def run(self) -> None:
+        """Pump until cancelled, waking on each event and at least every poll interval."""
+        while True:
+            try:
+                await self.pump()
+            except Exception as exc:
+                logger.warning("Announcement dispatch failed: %s", exc)
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), _POLL_INTERVAL_S)
+            except asyncio.TimeoutError:
+                pass
+
+    async def pump(self) -> None:
+        """Settle the announcement in flight, then send the next one if the conversation allows it."""
+        now = self._clock()
+        if self._in_flight is not None:
+            if self._phase is _Phase.PLAYING and now >= self._playback_until:
+                self._heard()
+            if self._in_flight is not None:
+                return
+
+        self._drop_stale(now)
+        if not self._queue:
+            return
+        item = self._queue[0]
+        if item.mode == "speak" and not self._may_speak(now):
+            return
+        self._queue.pop(0)
+        if item.mode == "speak":
+            self._in_flight = item
+            self._phase = _Phase.SENT
+            self._in_flight_response_id = None
+        try:
+            outcome = await self._inject(item.text, item.mode, item.id)
+        except asyncio.CancelledError:
+            self._put_back(item)
+            raise
+        except Exception as exc:
+            logger.warning("Announcement %s not sent, kept for later: %s", item.id, exc)
+            self._put_back(item)
+            return
+        self._settle(item, outcome)
+
+    def _settle(self, item: Announcement, outcome: InjectOutcome) -> None:
+        if outcome.status == "added":
+            self._publish("announce.sent", item)
+        elif outcome.status == "busy":
+            self._put_back(item)
+        elif self._in_flight is not item or self._phase is not _Phase.SENT:
+            return  # its response events already moved it on
+        elif outcome.status == "created":
+            self._start_speaking(item, outcome.response_id)
+        else:
+            # The user heard nothing of it: try again without spending a retry; expires_at still bounds it.
+            reason = outcome.status if outcome.reason is None else f"{outcome.status}:{outcome.reason}"
+            self._interrupt(reason, counts=False)
+
+    def _put_back(self, item: Announcement) -> None:
+        if self._in_flight is item:
+            self._in_flight = None
+        if item not in self._queue:
+            self._queue_item(item, first=True)
+
+    def _may_speak(self, now: float) -> bool:
+        if self._user_speaking or self._response_active:
+            return False
+        if self._turn_open:
+            if now - self._quiet_since < self.turn_timeout_s:
+                return False
+            logger.info("User turn unanswered for %.0f s; no longer waiting for it", self.turn_timeout_s)
+            self._turn_open = False
+        if now < max(self._quiet_since, self._playback_until) + self.quiet_gap_s:
+            return False
+        return self._can_create()
+
+    def _drop_stale(self, now: float) -> None:
+        kept: list[Announcement] = []
+        for item in self._queue:
+            if item.correlation_id is not None and item.correlation_id in self._closed_ids:
+                self._publish("announce.dropped", item, reason="cancelled")
+            elif item.expires_at is not None and now >= item.expires_at:
+                self._publish("announce.dropped", item, reason="expired")
+            else:
+                kept.append(item)
+        self._queue = kept
+
+    def _queue_item(self, item: Announcement, *, first: bool = False) -> None:
+        """Insert by priority; a re-queued item goes ahead of others of its priority."""
+        rank = PRIORITY_RANK[item.priority]
+        for index, queued in enumerate(self._queue):
+            queued_rank = PRIORITY_RANK[queued.priority]
+            if rank > queued_rank or (first and rank == queued_rank):
+                self._queue.insert(index, item)
+                return
+        self._queue.append(item)
+
+    def _start_speaking(self, item: Announcement, response_id: str | None) -> None:
+        self._in_flight = item
+        self._phase = _Phase.SPEAKING
+        self._in_flight_response_id = response_id
+        self._publish("announce.sent", item, response_id=response_id)
+
+    def _heard(self) -> None:
+        item = self._in_flight
+        if item is None:
+            return
+        self._in_flight = None
+        self._publish("announce.heard", item, response_id=self._in_flight_response_id)
+
+    def _interrupt(self, reason: str, *, counts: bool = True) -> None:
+        """Re-queue the item in flight; only a cut-off the user could hear (``counts``) spends a retry."""
+        item = self._in_flight
+        if item is None:
+            return
+        self._in_flight = None
+        if counts:
+            item.attempts += 1
+        if item.attempts > self.max_retries:
+            self._publish("announce.interrupted", item, reason=reason, requeued=False)
+            self._publish("announce.dropped", item, reason="retries_exhausted")
+            return
+        self._publish("announce.interrupted", item, reason=reason, requeued=True, counted=counts)
+        self._queue_item(item, first=True)
+
+    def _close(self, call_id: str) -> None:
+        self._closed_ids[call_id] = None
+        while len(self._closed_ids) > _MAX_CLOSED_IDS:
+            self._closed_ids.popitem(last=False)
+
+    def _on_event(self, event: Event) -> None:
+        now = event.ts_mono
+        payload = event.payload
+        if event.kind == "conv.user_speaking":
+            speaking = bool(payload.get("on"))
+            if not speaking and self._user_speaking:
+                self._quiet_since = now
+            self._user_speaking = speaking
+        elif event.kind == "conv.turn":
+            self._turn_open = payload.get("state") == "open"
+            if not self._turn_open:
+                self._quiet_since = max(self._quiet_since, now)
+        elif event.kind == "conv.response":
+            self._on_response(payload, now)
+        elif event.kind == "conv.playback":
+            until = payload.get("until")
+            if isinstance(until, (int, float)):
+                self._playback_until = float(until)
+            if payload.get("interrupted") and self._in_flight is not None and self._phase is not _Phase.SENT:
+                self._interrupt("playback_interrupted")
+        elif event.kind == "tool.accepted":
+            task_id = payload.get("task_id")
+            if isinstance(task_id, str) and event.correlation_id is not None:
+                self._task_ids[task_id] = event.correlation_id
+                while len(self._task_ids) > _MAX_CLOSED_IDS:
+                    self._task_ids.popitem(last=False)
+        else:
+            task_id = payload.get("task_id")
+            call_id = event.correlation_id or (self._task_ids.get(task_id) if isinstance(task_id, str) else None)
+            if call_id is not None:
+                self._close(call_id)
+        self._wake.set()
+
+    def _on_response(self, payload: dict[str, object], now: float) -> None:
+        state = payload.get("state")
+        response_id = payload.get("response_id")
+        response_id = response_id if isinstance(response_id, str) else None
+        if state == "created":
+            self._response_active = True
+            self._active_response_id = response_id
+            item_id = payload.get("announce_item_id")
+            if item_id is None:
+                return
+            if self._in_flight is not None and self._in_flight.id == item_id:
+                self._start_speaking(self._in_flight, response_id)
+                return
+            late = next((item for item in self._queue if item.id == item_id), None)
+            if late is not None and self._in_flight is None:
+                # The server accepted a create it was thought to have refused: follow that response.
+                self._queue.remove(late)
+                self._start_speaking(late, response_id)
+            return
+        if response_id is not None and self._active_response_id not in (None, response_id):
+            return
+        self._response_active = False
+        self._active_response_id = None
+        self._quiet_since = now
+        if self._in_flight is None or self._phase is _Phase.SENT or self._in_flight_response_id != response_id:
+            return
+        if state == "done":
+            self._phase = _Phase.PLAYING
+        elif payload.get("reason") == "session_closed":
+            self._interrupt("session_closed", counts=False)
+        else:
+            self._interrupt(f"response_{state}")
+
+    def _publish(self, kind: str, item: Announcement, **extra: object) -> None:
+        self._bus.publish(
+            kind,
+            SOURCE,
+            {"item_id": item.id, "task_id": item.task_id, "mode": item.mode, "attempt": item.attempts, **extra},
+            correlation_id=item.correlation_id,
+            priority=item.priority,
+            expires_at=item.expires_at,
+        )

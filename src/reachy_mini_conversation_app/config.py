@@ -177,6 +177,24 @@ def _env_gestures_level() -> str:
     return level
 
 
+DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS = 600
+# Shorter lets an announcement through sooner when the server never answers a turn, but on a slow model
+# it can go out while the user's reply is still being generated (refused, or spoken before that reply).
+DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S = 10.0
+
+
+def _env_non_negative(name: str, default: float) -> float:
+    """Read a number of at least 0 from the environment, falling back to ``default``."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning("Invalid %s=%r, using %s", name, raw, default)
+        return default
+
+
 APP_TIMEOUT_MINUTES_ENV = "REACHY_MINI_APP_TIMEOUT_MINUTES"
 DEFAULT_APP_TIMEOUT_MINUTES = 1440.0
 
@@ -381,6 +399,10 @@ class Config:
     LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
     GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     GESTURES_LEVEL = _env_gestures_level()
+    ANNOUNCEMENT_DISPATCHER_ENABLED = _env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=False)
+    ANNOUNCEMENT_QUIET_GAP_MS = _env_non_negative("ANNOUNCEMENT_QUIET_GAP_MS", DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS)
+    ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative("ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S)
+    EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
 
     logger.debug(
@@ -501,6 +523,14 @@ def refresh_runtime_config_from_env() -> None:
     config.LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
     config.GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     config.GESTURES_LEVEL = _env_gestures_level()
+    config.ANNOUNCEMENT_DISPATCHER_ENABLED = _env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=False)
+    config.ANNOUNCEMENT_QUIET_GAP_MS = _env_non_negative(
+        "ANNOUNCEMENT_QUIET_GAP_MS", DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS
+    )
+    config.ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative(
+        "ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S
+    )
+    config.EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
 
 
 # Files the app writes into its instance directory, migrated once when the

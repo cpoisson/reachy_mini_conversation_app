@@ -13,6 +13,7 @@ from typing import Any, Dict, Callable, Optional, Coroutine
 
 from pydantic import Field, BaseModel, PrivateAttr
 
+from reachy_mini_conversation_app.events import EventBus, compact
 from reachy_mini_conversation_app.tools.core_tools import (
     ToolDependencies,
     _safe_load_obj,
@@ -74,6 +75,7 @@ class BackgroundTool(ToolNotification):
     started_at: float = Field(default_factory=time.monotonic)
     completed_at: Optional[float] = None
     _task: Optional[asyncio.Task[None]] = PrivateAttr(default=None)
+    _cancel_reason: str = PrivateAttr(default="user")  # user, timeout or shutdown
 
     @property
     def tool_id(self) -> str:
@@ -109,6 +111,27 @@ class BackgroundToolManager(BaseModel):
     _lifecycle_tasks: list[asyncio.Task[None]] = PrivateAttr(default_factory=list)
     _max_tool_duration_seconds: float = PrivateAttr(default=86400)  # 1 day
     _max_tool_memory_seconds: float = PrivateAttr(default=3600)  # 1 hour
+    _events: Optional[EventBus] = PrivateAttr(default=None)
+
+    def set_event_bus(self, events: EventBus) -> None:
+        """Publish tool.accepted and task.done/failed/cancelled on ``events``."""
+        self._events = events
+
+    def _publish(self, kind: str, tool: BackgroundTool, **payload: Any) -> None:
+        if self._events is None or tool.is_idle_tool_call:
+            return
+        self._events.publish(
+            kind,
+            "tool_manager",
+            {
+                "call_id": tool.id,
+                "task_id": tool.tool_id,
+                "name": tool.tool_name,
+                "long_running": tool.is_long_running,
+                **payload,
+            },
+            correlation_id=tool.id,
+        )
 
     def set_loop(
         self,
@@ -162,6 +185,7 @@ class BackgroundToolManager(BaseModel):
             arguments=_safe_load_obj(tool_call_routine.args_json_str),
         )
         self._tools[background_tool.tool_id] = background_tool
+        self._publish("tool.accepted", background_tool)
 
         if is_long_running:
             # Queued before the task exists, so it always reaches listeners ahead of the final notification.
@@ -193,17 +217,20 @@ class BackgroundToolManager(BaseModel):
             if error == "Tool cancelled":
                 background_tool.status = ToolState.CANCELLED
                 logger.debug(f"Background tool cancelled: {background_tool.tool_name} (id={background_tool.id})")
+                self._publish("task.cancelled", background_tool, reason=background_tool._cancel_reason)
             else:
                 background_tool.status = ToolState.FAILED
                 logger.debug(
                     f"Background tool failed: {background_tool.tool_name} (id={background_tool.id}): {background_tool.error}"
                 )
+                self._publish("task.failed", background_tool, error=error)
             background_tool.error = result["error"]
 
         else:
             background_tool.result = result
             background_tool.status = ToolState.COMPLETED
             logger.debug(f"Background tool completed: {background_tool.tool_name} (id={background_tool.id})")
+            self._publish("task.done", background_tool, result=compact(result))
 
         await self._notification_queue.put(background_tool.get_notification())
         logger.debug(f"Queued notification for tool: {background_tool.tool_name} (id={background_tool.id})")
@@ -237,12 +264,13 @@ class BackgroundToolManager(BaseModel):
         logger.debug(f"Tool {tool_id} progress: {progress:.1%} - {message or ''}")
         return True
 
-    async def cancel_tool(self, tool_id: str, log: bool = True) -> bool:
+    async def cancel_tool(self, tool_id: str, log: bool = True, reason: str = "user") -> bool:
         """Cancel a running tool by ID.
 
         Args:
             tool_id: The tool ID to cancel
             log: Whether to log the cancellation
+            reason: Why it is cancelled (user, timeout or shutdown), reported in task.cancelled
 
         Returns:
             True if cancelled, False if tool not found or not running
@@ -260,6 +288,7 @@ class BackgroundToolManager(BaseModel):
             return True
 
         if tool._task:
+            tool._cancel_reason = reason
             tool._task.cancel()
             if log:
                 logger.info(f"Cancelled tool: {tool.tool_name} (id={tool_id})")
@@ -317,7 +346,7 @@ class BackgroundToolManager(BaseModel):
         self._lifecycle_tasks.clear()
 
         for tool_id in list(self._tools):
-            await self.cancel_tool(tool_id, log=False)
+            await self.cancel_tool(tool_id, log=False, reason="shutdown")
 
         logger.info("BackgroundToolManager shut down")
 
@@ -337,7 +366,7 @@ class BackgroundToolManager(BaseModel):
                     to_cancel.append(tool_id)
 
         for tool_id in to_cancel:
-            await self.cancel_tool(tool_id)
+            await self.cancel_tool(tool_id, reason="timeout")
 
         if to_cancel:
             logger.debug(f"Timed out {len(to_cancel)} tools")
