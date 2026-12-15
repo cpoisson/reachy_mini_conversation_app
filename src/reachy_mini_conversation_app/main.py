@@ -247,7 +247,10 @@ def run(
             # Read once: changing tasks.toml, the URL or the token takes an app restart.
             logger.info("Task backends: %s; decision journal: %s", ", ".join(backends), decisions_path)
     # Without the dispatcher it has no backend: set_timer and long tools run on the background tool manager.
-    tasks = TaskManager(timers=timers, delegation=delegation, config=tasks_config, decisions_path=decisions_path)
+    config.TASK_BACKENDS_LOADED = delegation is not None
+    tasks = TaskManager(
+        timers=timers, delegation=delegation, config=tasks_config, decisions_path=decisions_path, bus=events
+    )
 
     deps = ToolDependencies(
         reachy_mini=robot,

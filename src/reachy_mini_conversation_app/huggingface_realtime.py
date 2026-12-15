@@ -330,6 +330,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 )
                 for delegation in self._delegation.unannounced():
                     self._announce_delegation(delegation)
+                # Asked while no handler could say it, or cut by the previous handler's close.
+                for delegation in self._delegation.pending_questions():
+                    self._announce_question(delegation)
         # Why the current session ends: restart, shutdown, or connection_lost when nobody asked.
         self._session_close_reason: str | None = None
         self._session_close_cause: str | None = None
@@ -1178,22 +1181,31 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if delegation is None:
             return
         if event.kind == "task.input_required":
-            self._announce_question(delegation, event.payload)
+            timeout_s = event.payload.get("timeout_s")
+            self._announce_question(delegation, timeout_s if isinstance(timeout_s, (int, float)) else None)
         else:
             self._announce_delegation(delegation)
 
-    def _announce_question(self, delegation: Delegation, payload: dict[str, Any]) -> None:
-        """Queue a question the service asks about a running request, high priority, until it times out or stales."""
-        if self.dispatcher is None:
+    def _announce_question(self, delegation: Delegation, timeout_s: float | None = None) -> None:
+        """Ask the user what the service asks about a running request, high priority, while it waits for that answer."""
+        delegations = self._delegation
+        request_id = delegation.question_id
+        if self.dispatcher is None or delegations is None or delegation.question is None or request_id is None:
             return
-        timeout_s = payload.get("timeout_s") or config.DELEGATE_STALE_AFTER_S
+        timeout_s = timeout_s or config.DELEGATE_STALE_AFTER_S
+
+        def waiting() -> bool:
+            current = delegations.get(delegation.task_id)
+            return current is not None and current.state == "running" and current.question_id == request_id
+
         self.dispatcher.enqueue(
-            _question_announcement_text(delegation, str(payload.get("question") or "")),
+            _question_announcement_text(delegation, delegation.question),
             correlation_id=delegation.task_id,
             # Its own id: the question's announcement does not close the request.
-            task_id=str(payload.get("request_id")),
+            task_id=request_id,
             priority="high",
             expires_at=self.events.clock() + timeout_s if timeout_s else None,
+            valid=waiting,
         )
 
     def _announce_delegation(self, delegation: Delegation) -> None:

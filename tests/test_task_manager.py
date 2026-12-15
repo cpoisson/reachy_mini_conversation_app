@@ -89,7 +89,7 @@ class Run:
             clock=clock,
         )
         self.tasks = TaskManager(
-            delegation=self.client, config=tasks_config, decisions_path=decisions_path, clock=clock
+            delegation=self.client, config=tasks_config, decisions_path=decisions_path, bus=self.bus, clock=clock
         )
 
     def submit(self, task_id: str, text: str, kind: str | None = None, replaces: str | None = None) -> str:
@@ -136,7 +136,8 @@ async def test_openai_target_answers_with_a_speakable_reply(backend: FakeDecisio
     request = chat.requests[0]
     assert request["model"] == "small-model" and request["messages"][1]["content"] == "Capitale du Pérou ?"
     assert "'fr'" in request["messages"][0]["content"]
-    assert run.of("call-1", "task.routed") == [
+    assert run.of("call-1", "task.routed") == []
+    assert run.of("call-1", "task.assigned") == [
         {
             "call_id": "call-1",
             "task_id": "call-1",
@@ -145,8 +146,8 @@ async def test_openai_target_answers_with_a_speakable_reply(backend: FakeDecisio
             "task_backend": "quick",
             "profile": None,
             "reason": "kind:question",
-            "backend": "openai",
-            "target": "small-model",
+            "type": "openai",
+            "model": "small-model",
             "class": "quick",
         }
     ]
@@ -199,7 +200,7 @@ async def test_task_api_gets_the_rules_profile_repo_and_kind_and_a_correction_fo
         ("coding", "coding", None, "app"),
         ("coding", None, "call-1", "app"),
     ]
-    assert run.of("call-2", "task.routed")[0]["reason"] == "replaces"
+    assert run.of("call-2", "task.assigned")[0]["reason"] == "replaces"
     run.client.close()
 
 
@@ -216,7 +217,7 @@ async def test_milestones_are_kept_and_published_never_announced(backend: FakeDe
     await _until(lambda: len(run.of("call-1", "task.progress")) == 5)
 
     assert [p["milestone"] for p in run.of("call-1", "task.progress")] == [False, True, True, True, True]
-    routed = run.of("call-1", "task.routed")[-1]
+    routed = run.of("call-1", "task.routed")[0]
     assert (routed["task_backend"], routed["profile"], routed["class"], routed["eta_s"]) == (
         "gateway",
         "research",
@@ -245,7 +246,7 @@ async def test_long_task_outlives_the_deadline_and_its_answer_stales_from_its_ar
     run.submit("call-1", "Refactor the parser", kind="coding")
     await _until(lambda: "call-1" in backend.tasks)
     backend.emit("call-1", "routed", backend="agent", target="pi", reason="profile", **{"class": "long"}, eta_s=None)
-    await _until(lambda: len(run.of("call-1", "task.routed")) == 2)
+    await _until(lambda: run.of("call-1", "task.routed") != [])
     await asyncio.sleep(0.5)
     assert run.terminal("call-1") == []
 
@@ -290,7 +291,7 @@ async def test_question_is_published_answered_with_answer_task_then_cleared(
 async def test_answer_task_needs_a_task_id_with_several_questions_and_handles_an_answered_one(
     backend: FakeDecisionBackend, chat: FakeChat
 ) -> None:
-    """Two questions waiting: the tool lists them. A question answered elsewhere (409) is cleared, not an error."""
+    """Two questions waiting: the tool lists them. Answered elsewhere (409) or unknown (404): cleared, said so."""
     run = Run(":memory:", backend, chat)
     deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), tasks=run.tasks)
     for task_id in ("call-1", "call-2"):
@@ -305,6 +306,9 @@ async def test_answer_task_needs_a_task_id_with_several_questions_and_handles_an
     result = await AnswerTask()(deps, task_id="call-2", text="The first")
     assert result["status"] == "already_answered"
     assert [d.task_id for d in run.client.pending_questions()] == ["call-1"]
+    backend.questions["call-1"].clear()  # a question the service no longer knows (404)
+    assert (await AnswerTask()(deps, text="The first"))["status"] == "unknown_question"
+    assert run.client.pending_questions() == []
     run.client.close()
 
 
@@ -312,15 +316,27 @@ async def test_answer_task_needs_a_task_id_with_several_questions_and_handles_an
 async def test_restart_adopts_the_tasks_the_service_still_runs(
     tmp_path: Path, backend: FakeDecisionBackend, chat: FakeChat
 ) -> None:
-    """A store that lost a running task (GET /tasks?state=running lists it): the next run follows it to its end."""
+    """A store that lost a running task (GET /tasks?state=running lists it): the next run follows it to its end.
+
+    Tasks listed for another origin are left alone; one listed without a class is taken as long.
+    """
     first = Run(tmp_path / "a.sqlite3", backend, chat)
     first.submit("call-1", "Research e-bikes", kind="research")
     await _until(lambda: "call-1" in backend.tasks)
     first.client.close()
 
+    # Another client's task, and one listed without origin: only reachy's (or unmarked) ones are adopted.
+    for task_id, origin in (("other-1", "phone"), ("bare-1", None)):
+        body = {"task_id": task_id, "text": "Elsewhere", **({"origin": origin} if origin else {})}
+        backend.posts.append(body)
+        backend.tasks[task_id], backend._changed[task_id] = [], asyncio.Event()
+
     second = Run(tmp_path / "b.sqlite3", backend, chat)  # another store: the task is unknown there
     second.client.start()
-    await _until(lambda: second.client.get("call-1") is not None)
+    await _until(lambda: second.client.get("call-1") is not None and second.client.get("bare-1") is not None)
+    assert second.client.get("other-1") is None
+    bare = second.client.get("bare-1")
+    assert bare is not None and bare.task_class == "long"  # no class listed: no deadline that would cancel it
     adopted = second.client.get("call-1")
     assert adopted is not None and (adopted.text, adopted.task_backend, adopted.kind) == (
         "Research e-bikes",
@@ -333,23 +349,40 @@ async def test_restart_adopts_the_tasks_the_service_still_runs(
     second.client.close()
 
 
-def test_version_1_store_is_migrated(tmp_path: Path, backend: FakeDecisionBackend, chat: FakeChat) -> None:
-    """A store written before routing gains its columns; its requests keep their state."""
+@pytest.mark.asyncio
+async def test_version_1_store_is_migrated_and_its_running_request_goes_to_the_only_task_api_backend(
+    tmp_path: Path, backend: FakeDecisionBackend, chat: FakeChat
+) -> None:
+    """Upgrade with a request running and a timer pending in the same file, the migration cut after one column.
+
+    The migration adds the missing columns only; the request, stored before backends had names, is followed on
+    the only task-API backend to its end; the timer is untouched.
+    """
     path = tmp_path / "timers.sqlite3"
+    timer, _ = TimerScheduler(path, EventBus()).schedule(600, "pasta")
     db = sqlite3.connect(path)
-    db.execute("CREATE TABLE schema_versions (name TEXT PRIMARY KEY, version INTEGER)")
+    db.execute("CREATE TABLE IF NOT EXISTS schema_versions (name TEXT PRIMARY KEY, version INTEGER)")
     db.execute("INSERT INTO schema_versions VALUES ('delegations', 1)")
-    v1 = delegation_mod._SCHEMA.split("    kind TEXT,")[0].rstrip().rstrip(",") + "\n)"
-    db.execute(v1)
+    db.execute(delegation_mod._SCHEMA.split("    kind TEXT,")[0].rstrip().rstrip(",") + "\n)")
+    db.execute("ALTER TABLE delegations ADD COLUMN kind TEXT")  # an earlier migration stopped here
+    now = time.time()
     db.execute(
         "INSERT INTO delegations (task_id, text, language, state, outcome, speakable, created_at, updated_at)"
         " VALUES ('old', 'Old', 'en', 'finished', 'done', 'Yes.', ?, ?)",
-        (time.time(), time.time()),
+        (now, now),
+    )
+    db.execute(
+        "INSERT INTO delegations (task_id, text, language, state, posted, created_at, updated_at)"
+        " VALUES ('running', 'Summarise the news', 'en', 'running', 1, ?, ?)",
+        (now, now),
     )
     db.commit()
     db.close()
+    backend.tasks["running"], backend._changed["running"] = [], asyncio.Event()
 
+    timers = TimerScheduler(path, EventBus())
     run = Run(path, backend, chat)
+    run.client.start()
     old = run.client.get("old")
     assert old is not None and (old.state, old.speakable, old.task_backend, old.milestones) == (
         "finished",
@@ -357,6 +390,34 @@ def test_version_1_store_is_migrated(tmp_path: Path, backend: FakeDecisionBacken
         None,
         (),
     )
+    await _until(lambda: ("running", None) in backend.stream_requests)
+    backend.emit("running", "done", result={"speakable": "Quiet day.", "details": None})
+    await _until(lambda: run.terminal("running") != [])
+    assert run.terminal("running")[0].kind == "task.done"
+    kept = timers.get(timer.id)
+    assert kept is not None and kept.state == "scheduled"
+    run.client.close()
+
+
+@pytest.mark.asyncio
+async def test_long_task_keeps_resuming_through_an_outage_longer_than_the_retry_budget(
+    backend: FakeDecisionBackend, chat: FakeChat
+) -> None:
+    """Routed long, its service down past the retry delays: retried every long_retry_s, then followed to its end."""
+    run = Run(":memory:", backend, chat)
+    run.client.long_retry_s = 0.05
+    run.submit("call-1", "Refactor the parser", kind="coding")
+    await _until(lambda: "call-1" in backend.tasks)
+    backend.emit("call-1", "routed", backend="agent", target="coding", reason="profile", **{"class": "long"})
+    await _until(lambda: run.of("call-1", "task.routed") != [])
+    backend.down = True
+    backend.drop_streams("call-1")
+    await asyncio.sleep(0.4)  # retry delays (0.0, 0.01) long spent
+    assert run.terminal("call-1") == []
+    backend.down = False
+    backend.emit("call-1", "done", result={"speakable": "Done.", "details": None})
+    await _until(lambda: run.terminal("call-1") != [])
+    assert run.terminal("call-1")[0].kind == "task.done"
     run.client.close()
 
 
@@ -364,7 +425,10 @@ def test_version_1_store_is_migrated(tmp_path: Path, backend: FakeDecisionBacken
 async def test_choice_takes_the_first_matching_rule_else_the_default_and_is_journaled(
     tmp_path: Path, backend: FakeDecisionBackend, chat: FakeChat
 ) -> None:
-    """The Talker's kind, then keywords on whole words in any case, else default; one journal line per choice."""
+    """The Talker's kind, then keywords on whole words in any case, else default.
+
+    The journal has one line per choice, then one per outcome with the class known by then.
+    """
     journal = tmp_path / "task_decisions.jsonl"
     run = Run(":memory:", backend, chat, clock=lambda: 100.0, decisions_path=journal)
     assert run.submit("t1", "Fix the timer widget", kind="coding") == "gateway"
@@ -372,7 +436,10 @@ async def test_choice_takes_the_first_matching_rule_else_the_default_and_is_jour
     assert run.submit("t3", "Timers of the world", kind="research") == "gateway"
     assert run.submit("t4", "Capital of Peru?", kind="question") == "quick"
 
-    lines = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    def journaled() -> list[dict[str, Any]]:
+        return [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+
+    lines = [line for line in journaled() if "reason" in line]
     assert lines[0] == {
         "ts": 100.0,
         "task_id": "t1",
@@ -382,6 +449,7 @@ async def test_choice_takes_the_first_matching_rule_else_the_default_and_is_jour
         "profile": "coding",
         "repo": "app",
         "reason": "kind:coding",
+        "class": None,
     }
     assert [(line["reason"], line["profile"]) for line in lines] == [
         ("kind:coding", "coding"),
@@ -389,6 +457,9 @@ async def test_choice_takes_the_first_matching_rule_else_the_default_and_is_jour
         ("default", "research"),
         ("kind:question", None),
     ]
+    await _until(lambda: any(line["task_id"] == "t2" and "outcome" in line for line in journaled()))
+    outcome = next(line for line in journaled() if line["task_id"] == "t2" and "outcome" in line)
+    assert outcome == {"ts": 100.0, "task_id": "t2", "class": "quick", "outcome": "done", "failure": None}
     run.client.close()
 
 

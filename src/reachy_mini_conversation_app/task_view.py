@@ -134,11 +134,12 @@ class TaskView:
             task.task_id = str(payload.get("timer_id") or task.task_id)
             task.label = str(payload.get("label") or task.label)
             task.due_at = _number(payload.get("due_at"))
-        elif kind == "task.routed":
-            # The task manager's choice, then the task-API service's routing: each keeps what the other set.
+        elif kind in ("task.assigned", "task.routed"):
+            # The task manager's choice of backend, then the task-API service's routing.
             task.state = "routed"
-            task.backend = _text(payload.get("backend")) or task.backend
-            task.target = _text(payload.get("target")) or task.target
+            if kind == "task.routed":
+                task.backend = _text(payload.get("backend")) or task.backend
+                task.target = _text(payload.get("target")) or task.target
             task.task_backend = _text(payload.get("task_backend")) or task.task_backend
             task.profile = _text(payload.get("profile")) or task.profile
             task.task_class = _text(payload.get("class")) or task.task_class
@@ -149,7 +150,7 @@ class TaskView:
                 task.progress = _text(payload.get("message")) or task.progress
         elif kind == "task.input_required":
             task.question = _text(payload.get("question"))
-        elif kind == "task.answered":
+        elif kind == "task.input_resolved":
             task.question = None
         elif kind in ("task.done", "task.failed", "task.cancelled", "task.superseded"):
             if task.finished_at is not None:
@@ -162,7 +163,9 @@ class TaskView:
             superseded = payload.get("reason") == "superseded"
             task.outcome, task.reason = ("dropped", "superseded") if superseded else ("cancelled", None)
         elif kind.startswith("announce.") and task.finished_at is not None and task.outcome not in _FINAL_OUTCOMES:
-            self._announce(task, kind, payload)
+            # A delegated request's question is announced under its own id: it says nothing of the answer's fate.
+            if task.kind != "delegate" or payload.get("task_id") in (None, task.task_id):
+                self._announce(task, kind, payload)
         return True
 
     def _new_task(self, event: Event, correlation_id: str) -> Task | None:

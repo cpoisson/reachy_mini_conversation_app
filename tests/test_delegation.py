@@ -98,15 +98,16 @@ async def test_result_is_published_once_with_the_request_as_posted(run: Run, bac
             "kind": "question",
         }
     ]
-    assert run.kinds("call-1") == ["task.routed", "task.routed", "task.progress", "task.done"]
+    assert run.kinds("call-1") == ["task.assigned", "task.routed", "task.progress", "task.done"]
     done = run.terminal("call-1")[0]
     assert done.source == "delegate" and done.payload["result"] == {
         "speakable": "C'est Canberra.",
         "details": None,
         "details_url": None,
     }
-    decided, routed = [e.payload for e in run.events if e.kind == "task.routed"]
-    assert (decided["task_backend"], decided["reason"], decided["backend"]) == ("task-api", "default", "task-api")
+    decided = next(e.payload for e in run.events if e.kind == "task.assigned")
+    routed = next(e.payload for e in run.events if e.kind == "task.routed")
+    assert (decided["task_backend"], decided["reason"], decided["type"]) == ("task-api", "default", "task-api")
     assert (routed["task_backend"], routed["backend"], routed["target"]) == ("task-api", "stub", "echo")
     delegation = run.client.get("call-1")
     assert delegation is not None and (delegation.state, delegation.speakable) == ("finished", "C'est Canberra.")
@@ -190,7 +191,7 @@ async def test_dropped_stream_resumes_from_the_last_event(run: Run, backend: Fak
     await _until(lambda: run.terminal("call-1") != [])
 
     assert backend.stream_requests == [("call-1", None), ("call-1", "1")]
-    assert run.kinds("call-1") == ["task.routed", "task.routed", "task.done"]
+    assert run.kinds("call-1") == ["task.assigned", "task.routed", "task.done"]
 
 
 @pytest.mark.asyncio
@@ -300,7 +301,7 @@ async def test_app_restart_reattaches_to_a_running_request(tmp_path: Path, backe
     first.client.submit("call-1", "Summarise the news", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks)
     backend.emit("call-1", "routed", backend="inference", target="model", reason="default")
-    await _until(lambda: first.kinds("call-1").count("task.routed") == 2)
+    await _until(lambda: "task.routed" in first.kinds("call-1"))
     first.client.close()
     await asyncio.sleep(0.02)
 
@@ -355,7 +356,7 @@ async def test_parser_reads_comments_multiline_data_crlf_and_fields_without_a_sp
         terminal=True,
     )
     await _until(lambda: run.terminal("call-1") != [])
-    assert run.kinds("call-1") == ["task.routed", "task.routed", "task.done"]
+    assert run.kinds("call-1") == ["task.assigned", "task.routed", "task.done"]
     routed = [e for e in run.events if e.kind == "task.routed"][-1]
     assert (routed.payload["backend"], routed.payload["target"]) == ("stub", "echo")
     delegation = run.client.get("call-1")
@@ -386,7 +387,7 @@ async def test_stream_closed_without_a_terminal_event_is_resumed(run: Run, backe
     backend.emit("call-1", "done", result={"speakable": "Quiet day.", "details": None})
     await _until(lambda: run.terminal("call-1") != [])
     assert backend.stream_requests[-1] == ("call-1", "1")
-    assert run.kinds("call-1") == ["task.routed", "task.routed", "task.done"]
+    assert run.kinds("call-1") == ["task.assigned", "task.routed", "task.done"]
 
 
 @pytest.mark.asyncio

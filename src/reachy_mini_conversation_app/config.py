@@ -432,6 +432,7 @@ class Config:
     TASK_API_URL = os.getenv("TASK_API_URL") or os.getenv("DECISION_BACKEND_URL") or None
     TASK_API_TOKEN = os.getenv("TASK_API_TOKEN") or os.getenv("DECISION_BACKEND_TOKEN") or None
     TASK_API_PROFILE = os.getenv("TASK_API_PROFILE") or None
+    TASK_BACKENDS_LOADED = False  # set at startup once tasks.toml or TASK_API_URL gave usable backends
     DELEGATE_STALE_AFTER_S = _env_non_negative("DELEGATE_STALE_AFTER_S", DEFAULT_DELEGATE_STALE_AFTER_S)
     DELEGATE_CONNECT_BUDGET_S = _env_non_negative("DELEGATE_CONNECT_BUDGET_S", DEFAULT_DELEGATE_CONNECT_BUDGET_S)
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
@@ -540,10 +541,8 @@ def tasks_config_path() -> Path | None:
 
 
 def delegation_enabled() -> bool:
-    """Whether the delegate tool is offered: tasks.toml or a task-API URL is set and the dispatcher announces."""
-    path = tasks_config_path()
-    configured = bool(config.TASK_API_URL) or (path is not None and path.is_file())
-    return configured and config.ANNOUNCEMENT_DISPATCHER_ENABLED
+    """Whether delegate and answer_task are offered: task backends were loaded (tasks.toml or a task-API URL)."""
+    return config.TASK_BACKENDS_LOADED and config.ANNOUNCEMENT_DISPATCHER_ENABLED
 
 
 def refresh_runtime_config_from_env() -> None:

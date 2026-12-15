@@ -43,13 +43,19 @@ class AnswerTask(Tool):
         elif all(delegation.task_id != task_id for delegation in pending):
             return {"error": f"No question is waiting for {task_id!r}."}
         logger.info("Tool call: answer_task task_id=%s", task_id)
-        status = await deps.tasks.delegation.answer(task_id, text)
+        status = await deps.tasks.answer(task_id, text)
         if status == "failed":
             return {"error": "The answer could not be passed on; try again."}
-        if status == "closed":
+        if status == "answered":
             return {
                 "status": "already_answered",
                 "task_id": task_id,
                 "message": "That question was already answered; tell the user briefly.",
+            }
+        if status == "unknown":
+            return {
+                "status": "unknown_question",
+                "task_id": task_id,
+                "message": "Your backend assistant no longer asks that question; tell the user briefly.",
             }
         return {"status": "sent", "task_id": task_id}

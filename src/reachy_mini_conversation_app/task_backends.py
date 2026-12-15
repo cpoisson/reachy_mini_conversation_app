@@ -26,6 +26,15 @@ KINDS = ("question", "research", "coding", "other")
 DEFAULT_OPENAI_TIMEOUT_S = 30.0
 ENV_BACKEND = "task-api"  # name of the backend made from TASK_API_URL
 _UNDETERMINED_LANGUAGE = "und"
+# The keys each table may hold: anything else is a typo, refused rather than ignored.
+_TOP_KEYS = {"backends", "rules", "default"}
+_BACKEND_KEYS = {
+    "local": {"name", "type", "reply"},
+    "openai": {"name", "type", "url", "model", "token_env", "timeout_s"},
+    "task-api": {"name", "type", "url", "token_env", "profile"},
+}
+_RULE_KEYS = {"backend", "profile", "kind", "keywords", "repo"}
+_DEFAULT_KEYS = {"backend", "profile", "repo"}
 _MAX_TOKENS = 300
 MAX_SENTENCES = 3
 _SENTENCE_END = re.compile(r"(?<=[.!?…。！？])\s+")
@@ -129,11 +138,14 @@ def load_tasks_config(path: Path | None) -> TasksConfig | None:
         if os.getenv(f"DECISION_BACKEND_{name}") and not os.getenv(f"TASK_API_{name}"):
             logger.warning("DECISION_BACKEND_%s is deprecated: rename it TASK_API_%s", name, name)
     backend = TaskApiBackend(ENV_BACKEND, config.TASK_API_URL, config.TASK_API_TOKEN, config.TASK_API_PROFILE)
-    return TasksConfig(backends={ENV_BACKEND: backend}, default=Rule(ENV_BACKEND))
+    tasks_config = TasksConfig(backends={ENV_BACKEND: backend}, default=Rule(ENV_BACKEND))
+    _warn_without_profile(tasks_config)
+    return tasks_config
 
 
 def parse_tasks_config(document: dict[str, Any]) -> TasksConfig:
     """Validate a parsed ``tasks.toml``."""
+    _refuse_unknown_keys(document, _TOP_KEYS, "tasks.toml")
     raw_backends = document.get("backends")
     if not isinstance(raw_backends, list) or not raw_backends:
         raise TasksConfigError("tasks.toml declares no [[backends]]")
@@ -147,6 +159,7 @@ def parse_tasks_config(document: dict[str, Any]) -> TasksConfig:
     def rule(table: object, where: str) -> Rule:
         if not isinstance(table, dict):
             raise TasksConfigError(f"{where} must be a table")
+        _refuse_unknown_keys(table, _DEFAULT_KEYS if where == "default" else _RULE_KEYS, where)
         name = _required(table, "backend", where)
         if name not in backends:
             raise TasksConfigError(f"{where} names an unknown backend {name!r}")
@@ -171,7 +184,29 @@ def parse_tasks_config(document: dict[str, Any]) -> TasksConfig:
         default = Rule(next(iter(backends)))
     else:
         raise TasksConfigError("default = { backend = ... } is required with several backends")
-    return TasksConfig(backends, default, rules)
+    tasks_config = TasksConfig(backends, default, rules)
+    _warn_without_profile(tasks_config)
+    return tasks_config
+
+
+def _refuse_unknown_keys(table: dict[str, Any], known: set[str], where: str) -> None:
+    unknown = sorted(set(table) - known)
+    if unknown:
+        raise TasksConfigError(f"{where}: unknown key(s) {', '.join(unknown)}")
+
+
+def _warn_without_profile(tasks_config: TasksConfig) -> None:
+    """Warn about the rules sending to a task-API backend without a profile: the service picks its default."""
+    rules = [("default", tasks_config.default)]
+    rules += [(f"rule {rule.kind or ', '.join(rule.keywords)}", rule) for rule in tasks_config.rules]
+    for label, rule in rules:
+        backend = tasks_config.backends[rule.backend]
+        if isinstance(backend, TaskApiBackend) and not (rule.profile or backend.profile):
+            logger.warning(
+                "tasks: %s sends to %s without a profile, nor has the backend one: the service uses its default",
+                label,
+                backend.name,
+            )
 
 
 def _parse_backend(table: object, where: str) -> Backend:
@@ -179,6 +214,8 @@ def _parse_backend(table: object, where: str) -> Backend:
         raise TasksConfigError(f"{where} must be a table")
     name = _required(table, "name", where)
     kind = _required(table, "type", where)
+    if kind in _BACKEND_KEYS:
+        _refuse_unknown_keys(table, _BACKEND_KEYS[kind], where)
     if kind == "local":
         return LocalBackend(name, _required(table, "reply", where))
     token = _token(table, where)

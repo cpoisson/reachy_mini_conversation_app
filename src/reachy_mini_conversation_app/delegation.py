@@ -5,8 +5,9 @@ one chat completion on an ``openai`` backend, or a ``task-api`` service. On a ta
 posted (``POST /tasks``, task id = the tool call id, with the rule's ``profile`` and ``repo`` and the Talker's
 ``kind``), and its server-sent event stream is followed on the app's event loop, resumed with ``Last-Event-ID``
 after a drop or an end without a terminal event (a service restarting). Events go on the bus under the call id:
-``task.routed`` (the task manager's choice, then the service's), ``task.progress`` (with ``milestone``; never
-spoken), ``task.input_required`` (a question for the user, answered with :meth:`answer`), then exactly one of
+``task.assigned`` (the task manager's choice), ``task.routed`` (the service's), ``task.progress`` (with
+``milestone``; never spoken), ``task.input_required`` (a question for the user, answered with :meth:`answer`) and
+``task.input_resolved`` (answered, or no longer asked), then exactly one of
 ``task.done``, ``task.failed``, ``task.cancelled`` or ``task.superseded``. A transport error (backend unreachable,
 request refused or lost, no answer before the deadline) ends the request as ``task.failed`` with a ``failure``
 category; the raw error stays in logs and trace.
@@ -67,6 +68,8 @@ Outcome = Literal["done", "failed", "cancelled", "superseded"]
 # Why a request failed, as the robot can say it: the raw error goes to logs and trace only.
 Failure = Literal["unreachable", "rejected", "lost", "timeout", "error"]
 TaskClass = Literal["quick", "long"]
+# sent: the service took the answer; answered: it was answered already; unknown: the service does not know it.
+AnswerStatus = Literal["sent", "answered", "unknown", "failed"]
 _SCHEMA_VERSION = 2
 _MAX_MILESTONES = 3
 _KEEP_FINISHED_S = 3600  # finished requests stay visible to task_status for an hour
@@ -77,6 +80,7 @@ DEFAULT_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 15.0
 # The backend sends a keepalive comment every 15 s while a request runs: three missed means a dead connection.
 _TIMEOUT = httpx.Timeout(10.0, connect=2.0, read=45.0)
 _POST_RETRY_S = 0.5  # wait between posting attempts, within the connect budget
+DEFAULT_LONG_RETRY_S = 60.0  # past the retry delays, a long task's stream is tried again this often
 _WATCHDOG_MARGIN_S = 30.0  # past the deadline, the backend's own deadline cancel had this long to arrive
 
 _SCHEMA = """
@@ -190,6 +194,7 @@ class DelegationClient:
                 )
         self.stale_after_s = stale_after_s
         self.connect_budget_s = connect_budget_s
+        self.long_retry_s = DEFAULT_LONG_RETRY_S
         self._transport = transport
         self._retry_delays_s = tuple(retry_delays_s)
         self._clock = clock
@@ -204,9 +209,12 @@ class DelegationClient:
             row = self._db.execute("SELECT version FROM schema_versions WHERE name = 'delegations'").fetchone()
             if row is not None and row["version"] not in (1, _SCHEMA_VERSION):
                 raise sqlite3.DatabaseError(f"delegations table has schema version {row['version']}")
-            if row is not None and row["version"] == 1:
+            # Each ALTER commits on its own: add only the columns missing, so an interrupted migration resumes.
+            existing = {column["name"] for column in self._db.execute("PRAGMA table_info(delegations)")}
+            if existing:
                 for column in _V2_COLUMNS:
-                    self._db.execute(f"ALTER TABLE delegations ADD COLUMN {column}")
+                    if column.split()[0] not in existing:
+                        self._db.execute(f"ALTER TABLE delegations ADD COLUMN {column}")
             self._db.execute(_SCHEMA)
             self._db.execute(
                 "INSERT OR REPLACE INTO schema_versions (name, version) VALUES ('delegations', ?)", (_SCHEMA_VERSION,)
@@ -314,13 +322,13 @@ class DelegationClient:
                 ),
             )
         self._publish(
-            "task.routed",
+            "task.assigned",
             task_id,
             task_backend=backend,
             profile=profile,
             reason=reason,
-            backend=backend_type(chosen),
-            target=chosen.model if isinstance(chosen, OpenAIBackend) else None,
+            type=backend_type(chosen),
+            model=chosen.model if isinstance(chosen, OpenAIBackend) else None,
             **{"class": "quick" if direct else None},
         )
         if old is not None:
@@ -367,16 +375,17 @@ class DelegationClient:
         """Return the running requests whose service waits for the user's answer."""
         return [delegation for delegation in self._in_state("running") if delegation.question is not None]
 
-    async def answer(self, task_id: str, text: str) -> Literal["sent", "closed", "failed"]:
+    async def answer(self, task_id: str, text: str) -> AnswerStatus:
         """Post the user's answer to the pending question of ``task_id``.
 
-        Return ``closed`` when the service no longer waits for it (already answered, or unknown), ``failed`` when
-        it could not be reached; the question is cleared unless ``failed``.
+        Return ``answered`` when it was answered already (in the agent's own terminal), ``unknown`` when the
+        service does not know that question, ``failed`` when it could not be reached; the question is cleared
+        unless ``failed``.
         """
         delegation = self.get(task_id)
-        backend = self._backends.get(delegation.task_backend or "") if delegation is not None else None
+        backend = self._backend_of(delegation) if delegation is not None else None
         if delegation is None or delegation.question_id is None or not isinstance(backend, TaskApiBackend):
-            return "closed"
+            return "unknown"
         body = {"request_id": delegation.question_id, "text": text}
         try:
             async with self._client(backend) as client:
@@ -387,14 +396,28 @@ class DelegationClient:
         if response.status_code not in (202, 404, 409):
             logger.warning("Answering delegated request %s answered %s", task_id, response.status_code)
             return "failed"
-        status: Literal["sent", "closed"] = "sent" if response.status_code == 202 else "closed"
-        with self._db:
-            self._db.execute(
-                "UPDATE delegations SET question = NULL, question_id = NULL WHERE task_id = ? AND question_id = ?",
-                (task_id, delegation.question_id),
-            )
-        self._publish("task.answered", task_id, request_id=delegation.question_id, status=status)
+        statuses: dict[int, AnswerStatus] = {202: "sent", 404: "unknown", 409: "answered"}
+        status = statuses[response.status_code]
+        self._resolve_question(task_id, delegation.question_id, status)
         return status
+
+    def _resolve_question(self, task_id: str, request_id: str, via: str) -> None:
+        """Clear the question ``request_id`` if it is still the pending one; its queued announcement drops."""
+        with self._db:
+            cursor = self._db.execute(
+                "UPDATE delegations SET question = NULL, question_id = NULL WHERE task_id = ? AND question_id = ?",
+                (task_id, request_id),
+            )
+        if cursor.rowcount == 1:
+            self._publish("task.input_resolved", task_id, request_id=request_id, via=via)
+
+    def _backend_of(self, delegation: Delegation) -> Backend | None:
+        """Return the backend of ``delegation``; one stored before backends had names goes to the only task-API one."""
+        backend = self._backends.get(delegation.task_backend or "")
+        if backend is not None:
+            return backend
+        task_apis = [backend for backend in self._backends.values() if isinstance(backend, TaskApiBackend)]
+        return task_apis[0] if len(task_apis) == 1 else None
 
     def _in_state(self, state: DelegationState) -> list[Delegation]:
         rows = self._db.execute("SELECT * FROM delegations WHERE state = ? ORDER BY updated_at", (state,)).fetchall()
@@ -449,7 +472,7 @@ class DelegationClient:
         delegation = self.get(task_id)
         if delegation is None or delegation.state != "running":
             return
-        backend = self._backends.get(delegation.task_backend or "")
+        backend = self._backend_of(delegation)
         if backend is None:
             error = f"backend {delegation.task_backend!r} is not configured"
             self._finish(task_id, "failed", failure="error", error=error)
@@ -524,8 +547,12 @@ class DelegationClient:
                     await asyncio.sleep(_POST_RETRY_S)
                     continue
                 if failures >= len(self._retry_delays_s):
-                    self._finish(task_id, "failed", failure="unreachable", error=error)
-                    return
+                    if delegation.task_class != "long":
+                        self._finish(task_id, "failed", failure="unreachable", error=error)
+                        return
+                    # A long task outlives an outage of its service (a laptop asleep): only a 404 or its end stop it.
+                    await asyncio.sleep(self.long_retry_s)
+                    continue
                 await asyncio.sleep(self._retry_delays_s[failures])
                 failures += 1
 
@@ -633,6 +660,10 @@ class DelegationClient:
                 question=question.strip(),
                 timeout_s=timeout_s if isinstance(timeout_s, (int, float)) and timeout_s > 0 else None,
             )
+        elif kind == "input_resolved":
+            request_id = payload.get("request_id")
+            if isinstance(request_id, str):
+                self._resolve_question(task_id, request_id, str(payload.get("via") or "service"))
         elif kind == "done":
             result = payload.get("result")
             result = result if isinstance(result, dict) else {}
@@ -709,7 +740,10 @@ class DelegationClient:
             task_id = item.get("task_id") if isinstance(item, dict) else None
             if not isinstance(task_id, str) or self.get(task_id) is not None:
                 continue
-            task_class = item.get("class") if item.get("class") in ("quick", "long") else None
+            if item.get("origin", ORIGIN) != ORIGIN:
+                continue  # another client's task
+            # No deadline unless known quick: the watchdog would cancel a live task.
+            task_class = "quick" if item.get("class") == "quick" else "long"
             with self._db:
                 self._db.execute(
                     "INSERT INTO delegations (task_id, text, language, state, posted, created_at, updated_at, kind,"
@@ -731,7 +765,7 @@ class DelegationClient:
 
     async def _delete(self, delegation: Delegation) -> None:
         """Ask the task-API service of ``delegation`` to cancel it, best effort."""
-        backend = self._backends.get(delegation.task_backend or "")
+        backend = self._backend_of(delegation)
         if not isinstance(backend, TaskApiBackend):
             return
         task_id = delegation.task_id

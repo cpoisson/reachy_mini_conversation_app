@@ -24,26 +24,30 @@ from reachy_mini_conversation_app.tools.task_status import TaskStatus
 
 
 @pytest.mark.parametrize(
-    ("url", "dispatcher", "explicit", "offered"),
+    ("loaded", "dispatcher", "explicit", "offered"),
     [
-        ("http://backend.local", True, None, True),
-        (None, True, None, False),
-        ("http://backend.local", False, None, False),
-        ("http://backend.local", True, ["dance"], False),
-        ("http://backend.local", True, ["dance", "delegate"], True),
-        (None, True, ["dance", "delegate"], False),
+        (True, True, None, True),
+        (False, True, None, False),
+        (True, False, None, False),
+        (True, True, ["dance"], False),
+        (True, True, ["dance", "delegate"], True),
+        (False, True, ["dance", "delegate"], False),
     ],
 )
-def test_delegate_is_offered_only_with_a_backend_and_the_dispatcher(
+def test_delegate_is_offered_only_with_loaded_backends_and_the_dispatcher(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    url: str | None,
+    loaded: bool,
     dispatcher: bool,
     explicit: list[str] | None,
     offered: bool,
 ) -> None:
-    """Unset URL or dispatcher off: the baseline tool list. An explicit tool list decides for its profile."""
+    """Task backends not loaded (none set, or tasks.toml broken) or dispatcher off: the baseline tool list.
+
+    An explicit tool list decides for its profile; answer_task comes with delegate.
+    """
     write_profile("probe", tmp_path / "probe", "hello", ["dance"])
+    (tmp_path / "tasks.toml").write_text("[[backends", encoding="utf-8")  # present but unusable unless loaded
     if explicit is not None:
         write_profile_tool_override("probe", explicit, tmp_path)
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "probe")
@@ -51,26 +55,8 @@ def test_delegate_is_offered_only_with_a_backend_and_the_dispatcher(
     monkeypatch.setattr(config_mod.config, "INSTANCE_PATH", tmp_path)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
-    monkeypatch.setattr(config_mod.config, "TASK_API_URL", url)
-    monkeypatch.setattr(config_mod.config, "ANNOUNCEMENT_DISPATCHER_ENABLED", dispatcher)
-
-    names = _read_profile_tool_names(tmp_path)
-    assert ("delegate" in names) is offered and ("answer_task" in names) is offered
-
-
-@pytest.mark.parametrize(("dispatcher", "offered"), [(True, True), (False, False)])
-def test_a_tasks_file_offers_delegate_without_a_url(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dispatcher: bool, offered: bool
-) -> None:
-    """tasks.toml in the settings directory configures delegation on its own; the dispatcher still gates it."""
-    write_profile("probe", tmp_path / "probe", "hello", ["dance"])
-    (tmp_path / "tasks.toml").write_text('[[backends]]\nname = "a"\ntype = "local"\nreply = "no"\n', encoding="utf-8")
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "probe")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", tmp_path)
-    monkeypatch.setattr(config_mod.config, "INSTANCE_PATH", tmp_path)
-    monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
-    monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
-    monkeypatch.setattr(config_mod.config, "TASK_API_URL", None)
+    monkeypatch.setattr(config_mod.config, "TASK_API_URL", "http://backend.local")
+    monkeypatch.setattr(config_mod.config, "TASK_BACKENDS_LOADED", loaded)
     monkeypatch.setattr(config_mod.config, "ANNOUNCEMENT_DISPATCHER_ENABLED", dispatcher)
 
     names = _read_profile_tool_names(tmp_path)

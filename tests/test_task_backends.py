@@ -93,6 +93,9 @@ def test_example_parses_into_backends_rules_and_default(monkeypatch: pytest.Monk
         (_LOCAL + '[[rules]]\nbackend = "a"\nkind = "poetry"', "kind must be"),
         (_LOCAL + '[[rules]]\nbackend = "a"', "kind or keywords"),
         (_LOCAL + _LOCAL.replace('"a"', '"b"'), "default"),
+        (_LOCAL + '[[rule]]\nbackend = "a"\nkind = "coding"', "unknown key.*rule"),
+        ('[[backends]]\nname = "a"\ntype = "task-api"\nurl = "http://x"\ntoken = "secret"', "unknown key.*token"),
+        ('default = { backend = "a", kind = "coding" }\n' + _LOCAL, "default: unknown key.*kind"),
     ],
 )
 def test_invalid_config_is_refused_with_the_reason(text: str, message: str) -> None:
@@ -162,3 +165,12 @@ def test_speakable_strips_markdown_links_and_extra_sentences() -> None:
     """The openai backend's answer is cut to what a speech synthesizer should read."""
     text = "# Title\n**Lima** is the [capital](https://x.y). See https://x.y. It is big. Very big. Huge"
     assert to_speakable(text) == "Title Lima is the capital. See It is big. Very big."
+
+
+def test_task_api_rule_without_any_profile_is_warned_about(caplog: pytest.LogCaptureFixture) -> None:
+    """Neither the rule nor the backend names a profile: the service will use its default, said loudly at load."""
+    text = '[[backends]]\nname = "g"\ntype = "task-api"\nurl = "http://g"\n[[rules]]\nkind = "coding"\nbackend = "g"\n'
+    with caplog.at_level(logging.WARNING):
+        parse(text)
+    assert "rule coding sends to g without a profile" in caplog.text
+    assert "default sends to g without a profile" in caplog.text

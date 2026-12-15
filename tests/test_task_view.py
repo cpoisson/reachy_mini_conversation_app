@@ -311,3 +311,34 @@ def test_done_keeps_the_newest_twenty_for_an_hour(bus: EventBus, clock: Clock) -
     assert ids == [f"call-{index}" for index in range(MAX_DONE + 4, 4, -1)]
     clock.advance(3601)
     assert _tasks(view) == []
+
+
+def test_delegated_request_shows_its_backend_and_question_and_a_dropped_question_leaves_its_outcome(
+    bus: EventBus, clock: Clock
+) -> None:
+    """task.assigned names the backend; a question shows until resolved; its own announcement's fate is not the task's."""
+    view = TaskView(bus, clock=clock)
+    _call(bus, "call-1", "delegate", {"task": "Book a table"}, long_running=False)
+    payload = {"call_id": "call-1", "task_id": "call-1", "name": "delegate"}
+    bus.publish(
+        "task.assigned",
+        "delegate",
+        {**payload, "task_backend": "gateway", "profile": "research", "type": "task-api", "class": None},
+        correlation_id="call-1",
+    )
+    bus.publish("task.input_required", "delegate", {**payload, "question": "How many?"}, correlation_id="call-1")
+    task = _only(view)
+    assert (task["state"], task["task_backend"], task["profile"], task["question"]) == (
+        "routed",
+        "gateway",
+        "research",
+        "How many?",
+    )
+    bus.publish("task.input_resolved", "delegate", {**payload, "request_id": "q1"}, correlation_id="call-1")
+    assert _only(view)["question"] is None
+
+    bus.publish("task.done", "delegate", {**payload, "result": {"speakable": "Booked."}}, correlation_id="call-1")
+    _announce(bus, "call-1", "dropped", task_id="q1", reason="invalid")
+    assert _only(view)["outcome"] == "queued"
+    _announce(bus, "call-1", "heard", task_id="call-1")
+    assert _only(view)["outcome"] == "heard"

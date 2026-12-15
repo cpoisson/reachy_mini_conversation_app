@@ -1025,7 +1025,7 @@ def _close_app(app: App) -> None:
 
 @pytest.mark.asyncio
 async def test_delegated_answer_is_announced_once(delegating_app: App, backend: FakeDecisionBackend) -> None:
-    """The backend's answer is spoken once; the call's trace is requested, accepted, routed (twice), done."""
+    """The backend's answer is spoken once; the call's trace is requested, accepted, assigned, routed, done."""
     app = delegating_app
     handler = app.handler()
     server = ScriptedServer()
@@ -1046,7 +1046,7 @@ async def test_delegated_answer_is_announced_once(delegating_app: App, backend: 
     trace = app.traced()
     assert [
         e["kind"] for e in trace if e["correlation_id"] == "call-1" and e["kind"].startswith(("tool.", "task."))
-    ] == ["tool.requested", "tool.accepted", "task.routed", "task.routed", "task.done"]
+    ] == ["tool.requested", "tool.accepted", "task.assigned", "task.routed", "task.done"]
     _close_app(app)
 
 
@@ -1073,6 +1073,73 @@ async def test_question_from_the_service_is_spoken_at_high_priority_and_leaves_t
     assert app.delegation is not None
     delegation = app.delegation.get("call-1")
     assert delegation is not None and (delegation.state, delegation.question) == ("running", "For how many people?")
+    _close_app(app)
+
+
+@pytest.mark.asyncio
+async def test_question_is_dropped_once_replaced_resolved_or_its_task_ended(
+    delegating_app: App, backend: FakeDecisionBackend
+) -> None:
+    """Held while the user speaks: a newer question, input_resolved, then the task's end each drop the queued one."""
+    app = delegating_app
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "delegate", "call-1", task="Book a table for tonight")
+    await _until(lambda: "call-1" in backend.tasks)
+    server.user_turn_starts()
+
+    def dropped(request_id: str) -> str | None:
+        return next(
+            (
+                e.payload["reason"]
+                for e in app.events
+                if e.kind == "announce.dropped" and e.payload["task_id"] == request_id
+            ),
+            None,
+        )
+
+    backend.emit("call-1", "input_required", request_id="q1", question="For how many people?", timeout_s=None)
+    await _until(lambda: any(e.kind == "announce.queued" and e.payload["task_id"] == "q1" for e in app.events))
+    backend.emit("call-1", "input_required", request_id="q2", question="At what time?", timeout_s=None)
+    await _until(lambda: dropped("q1") == "invalid")
+    backend.emit("call-1", "input_resolved", request_id="q2", via="terminal")
+    await _until(lambda: dropped("q2") == "invalid")
+    backend.emit("call-1", "input_required", request_id="q3", question="Indoors?", timeout_s=None)
+    await _until(lambda: any(e.kind == "announce.queued" and e.payload["task_id"] == "q3" for e in app.events))
+    backend.emit("call-1", "done", result={"speakable": "Booked for four at eight.", "details": None})
+    await _until(lambda: dropped("q3") == "invalid")
+    server.close()
+    await session
+
+    assert app.delegation is not None
+    delegation = app.delegation.get("call-1")
+    assert delegation is not None and (delegation.state, delegation.question) == ("finished", None)
+    assert [e.payload["via"] for e in app.events if e.kind == "task.input_resolved"] == ["terminal"]
+    assert _announcement_texts(server) == []
+    _close_app(app)
+
+
+@pytest.mark.asyncio
+async def test_pending_question_is_asked_again_by_the_next_handler(
+    delegating_app: App, backend: FakeDecisionBackend
+) -> None:
+    """A backend restart drops the queued question; the next handler queues it again while it is still asked."""
+    app = delegating_app
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "delegate", "call-1", task="Book a table for tonight")
+    await _until(lambda: "call-1" in backend.tasks)
+    server.user_turn_starts()
+    backend.emit("call-1", "input_required", request_id="q1", question="For how many people?", timeout_s=None)
+    await _until(lambda: any(e.kind == "announce.queued" for e in app.events))
+    server.close()
+    await session
+
+    app.handler()
+    queued = [e.payload["task_id"] for e in app.events if e.kind == "announce.queued"]
+    assert queued == ["q1", "q1"]
     _close_app(app)
 
 

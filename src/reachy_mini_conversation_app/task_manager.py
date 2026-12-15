@@ -2,10 +2,10 @@
 
 Timers run on the app's timer scheduler. A delegated request goes to the first rule of ``tasks.toml`` matching the
 Talker's ``kind`` hint or a keyword of its text, else to the default backend; a correction goes where the request
-it corrects went. Each choice is appended to a JSONL journal. The scheduler and the delegation client keep their
-tasks; ``task_status``, ``task_cancel`` and the Tasks view reach them through here. Long tools the background tool
-manager runs are not moved here: the Tasks view observes them from their events, and ``task_cancel`` cancels them
-on the tool manager.
+it corrects went. Each choice is appended to a JSONL journal, then the request's class and outcome once known.
+The scheduler and the delegation client keep their tasks; ``task_status``, ``task_cancel`` and the Tasks view reach
+them through here. Long tools the background tool manager runs are not moved here: the Tasks view observes them
+from their events, and ``task_cancel`` cancels them on the tool manager.
 """
 
 import re
@@ -17,8 +17,10 @@ from pathlib import Path
 from dataclasses import dataclass
 from collections.abc import Callable
 
+from reachy_mini_conversation_app.events import Event, EventBus
 from reachy_mini_conversation_app.timers import Timer, TimerScheduler
-from reachy_mini_conversation_app.delegation import Delegation, DelegationClient
+from reachy_mini_conversation_app.delegation import SOURCE as DELEGATE_SOURCE
+from reachy_mini_conversation_app.delegation import Delegation, AnswerStatus, DelegationClient
 from reachy_mini_conversation_app.task_backends import Rule, TasksConfig, TaskApiBackend
 
 
@@ -26,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 DECISIONS_FILENAME = "task_decisions.jsonl"
 TIMERS_BACKEND = "timers"
+_OUTCOMES = {"task.done", "task.failed", "task.cancelled", "task.superseded"}
 
 Task = Timer | Delegation
 
@@ -78,14 +81,20 @@ class TaskManager:
         delegation: DelegationClient | None = None,
         config: TasksConfig | None = None,
         decisions_path: Path | None = None,
+        bus: EventBus | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        """Run timers on ``timers`` and delegated requests on ``delegation``, on the backend ``config`` chooses."""
+        """Run timers on ``timers`` and delegated requests on ``delegation``, on the backend ``config`` chooses.
+
+        With ``bus``, the outcome of each delegated request is journaled too.
+        """
         self.timers = timers
         self.delegation = delegation
         self.config = config
         self._decisions_path = decisions_path
         self._clock = clock
+        if bus is not None and decisions_path is not None:
+            bus.subscribe(self._on_outcome, _OUTCOMES)
 
     def start(self) -> None:
         """Start the backends: ring timers due meanwhile, re-attach running requests; idempotent."""
@@ -154,6 +163,10 @@ class TaskManager:
         """Return the delegated requests whose backend waits for the user's answer."""
         return self.delegation.pending_questions() if self.delegation is not None else []
 
+    async def answer(self, task_id: str, text: str) -> AnswerStatus:
+        """Pass the user's answer to the question the delegated request ``task_id`` asked."""
+        return await self.delegation.answer(task_id, text) if self.delegation is not None else "unknown"
+
     def _choose(self, task_id: str, request: DelegatedRequest) -> Choice:
         """Pick the backend of a delegated request and journal the choice."""
         assert self.config is not None and self.delegation is not None
@@ -164,7 +177,20 @@ class TaskManager:
             choice = self._match(request.text, request.kind) or self._choice(self.config.default, "default")
         # TODO: with no rule matched, a classifier (a light model, or an openai backend given about a second)
         # could label the request with one of KINDS and the kind rules be tried again.
-        self._journal(task_id, request, choice)
+        backend = self.config.backends[choice.backend]
+        task_class = None if isinstance(backend, TaskApiBackend) else "quick"
+        self._journal(
+            {
+                "task_id": task_id,
+                "text": request.text,
+                "kind": request.kind,
+                "backend": choice.backend,
+                "profile": choice.profile,
+                "repo": choice.repo,
+                "reason": choice.reason,
+                "class": task_class,
+            }
+        )
         return choice
 
     def _match(self, text: str, kind: str | None) -> Choice | None:
@@ -184,22 +210,25 @@ class TaskManager:
         profile = rule.profile or (backend.profile if isinstance(backend, TaskApiBackend) else None)
         return Choice(rule.backend, profile, reason, rule.repo)
 
-    def _journal(self, task_id: str, request: DelegatedRequest, choice: Choice) -> None:
-        """Append one choice to the journal; a write error is logged, never raised."""
+    def _on_outcome(self, event: Event) -> None:
+        if event.source != DELEGATE_SOURCE or event.correlation_id is None or self.delegation is None:
+            return
+        delegation = self.delegation.get(event.correlation_id)
+        self._journal(
+            {
+                "task_id": event.correlation_id,
+                "class": delegation.task_class if delegation is not None else None,
+                "outcome": event.kind.removeprefix("task."),
+                "failure": event.payload.get("failure"),
+            }
+        )
+
+    def _journal(self, record: dict[str, Any]) -> None:
+        """Append one record (a choice, or a delegated request's outcome); a write error is logged, never raised."""
         if self._decisions_path is None:
             return
-        line: dict[str, Any] = {
-            "ts": self._clock(),
-            "task_id": task_id,
-            "text": request.text,
-            "kind": request.kind,
-            "backend": choice.backend,
-            "profile": choice.profile,
-            "repo": choice.repo,
-            "reason": choice.reason,
-        }
         try:
             with self._decisions_path.open("a", encoding="utf-8") as journal:
-                journal.write(json.dumps(line, ensure_ascii=False) + "\n")
+                journal.write(json.dumps({"ts": self._clock(), **record}, ensure_ascii=False) + "\n")
         except OSError as exc:
-            logger.warning("Could not journal the backend of %s: %s", task_id, exc)
+            logger.warning("Could not journal task %s: %s", record.get("task_id"), exc)
