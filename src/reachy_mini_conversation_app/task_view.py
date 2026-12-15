@@ -2,7 +2,8 @@
 
 A task is keyed by its correlation id (the tool call's id). It is in progress until its terminal ``task.*``
 event, then done; the ``announce.*`` events that follow set its outcome. Done tasks stay for an hour, at most
-``MAX_DONE`` of them. The timers' and delegations' stores seed the tasks they still hold, so the list survives
+``MAX_DONE`` of them. The deletion of an unheard announcement's item from the conversation (``conv.item_*``)
+joins its task's timeline. The timers' and delegations' stores seed the tasks they still hold, so the list survives
 an app restart. Events arrive on the bus loop and snapshots are read from the /rpc thread, hence the lock.
 """
 
@@ -28,6 +29,8 @@ MAX_DONE = 20
 _KEEP_DONE_S = 3600  # 1 hour
 _MAX_TIMELINE = 40
 _MAX_REQUESTED = 50  # calls requested but not accepted yet, whose arguments name the task
+_MAX_ANNOUNCEMENTS = 100  # announcement item ids remembered, to place the deletion of their conversation items
+_ITEM_EVENTS = {"conv.item_deleted", "conv.item_delete_failed"}
 _FINAL_OUTCOMES = {"cancelled", "failed"}  # what the announcement events that follow do not change
 
 
@@ -69,6 +72,7 @@ class TaskView:
         self._lock = threading.Lock()
         self._tasks: dict[str, Task] = {}
         self._requested: dict[str, dict[str, Any]] = {}
+        self._announcements: dict[str, str] = {}  # announcement item id -> correlation id
         # Called after each change, from the thread that published the event.
         self.on_change: Callable[[], None] | None = None
         for delegation_row in reversed(delegation.recent() if delegation is not None else []):
@@ -90,10 +94,14 @@ class TaskView:
             return {"now": self._clock(), "tasks": [asdict(task) for task in tasks]}
 
     def _on_event(self, event: Event) -> None:
-        if event.correlation_id is None or not event.kind.startswith(("tool.", "task.", "announce.")):
-            return
         with self._lock:
-            changed = self._apply(event, event.correlation_id)
+            if event.kind in _ITEM_EVENTS:
+                correlation_id = self._announcements.get(str(event.payload.get("announce_item_id")))
+            elif event.kind.startswith(("tool.", "task.", "announce.")):
+                correlation_id = event.correlation_id
+            else:
+                return
+            changed = correlation_id is not None and self._apply(event, correlation_id)
         if changed and self.on_change is not None:
             self.on_change()
 
@@ -108,6 +116,10 @@ class TaskView:
             while len(self._requested) > _MAX_REQUESTED:
                 self._requested.pop(next(iter(self._requested)))
             return False
+        if kind.startswith("announce.") and isinstance(payload.get("item_id"), str):
+            self._announcements[payload["item_id"]] = correlation_id
+            while len(self._announcements) > _MAX_ANNOUNCEMENTS:
+                self._announcements.pop(next(iter(self._announcements)))
         task = self._tasks.get(correlation_id)
         if task is None:
             task = self._new_task(event, correlation_id)

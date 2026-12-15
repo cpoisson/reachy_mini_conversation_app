@@ -106,6 +106,30 @@ def test_scheduled_timer_counts_down_then_its_announcement_is_cut_off_and_heard(
     assert task["timeline"][2]["at"] - task["timeline"][0]["at"] == 300
 
 
+def test_announcement_cut_unheard_then_settled_by_a_reply_is_heard_with_its_item_deletion(
+    bus: EventBus, clock: Clock
+) -> None:
+    """Cut before heard, its item deleted from the conversation, then told in a reply: Heard, deletion in the timeline."""
+    view = TaskView(bus, clock=clock)
+    _call(bus, "call-1", "delegate", {"task": "Capital of Australia?"}, long_running=False)
+    bus.publish("task.done", "delegate", {"result": {"speakable": "Canberra."}}, correlation_id="call-1")
+    _announce(bus, "call-1", "queued", item_id="ann-1")
+    _announce(bus, "call-1", "sent", item_id="ann-1")
+    _announce(bus, "call-1", "interrupted", item_id="ann-1", reason="cut_before_heard", requeued=True)
+    bus.publish("conv.item_deleted", "handler", {"item_id": "item-9", "announce_item_id": "ann-1"})
+    bus.publish("conv.item_deleted", "handler", {"item_id": "item-8", "announce_item_id": "unknown"})
+    assert _only(view)["outcome"] == "cut_off"
+    _announce(bus, "call-1", "heard", item_id="ann-1", via="user_turn", by="resp-2")
+
+    task = _only(view)
+    assert task["outcome"] == "heard"
+    assert [entry["kind"] for entry in task["timeline"]][-3:] == [
+        "announce.interrupted",
+        "conv.item_deleted",
+        "announce.heard",
+    ]
+
+
 def test_timer_with_the_dispatcher_off_is_a_long_running_tool_that_ends_done(bus: EventBus, clock: Clock) -> None:
     """The baseline set_timer: due time from its arguments, then Done, as no announcement follows."""
     view = TaskView(bus, clock=clock)
