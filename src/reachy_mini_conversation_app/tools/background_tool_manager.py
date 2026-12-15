@@ -13,6 +13,7 @@ from typing import Any, Dict, Callable, Optional, Coroutine
 
 from pydantic import Field, BaseModel, PrivateAttr
 
+from reachy_mini_conversation_app.events import EventBus
 from reachy_mini_conversation_app.tools.core_tools import (
     ToolDependencies,
     _safe_load_obj,
@@ -109,6 +110,27 @@ class BackgroundToolManager(BaseModel):
     _lifecycle_tasks: list[asyncio.Task[None]] = PrivateAttr(default_factory=list)
     _max_tool_duration_seconds: float = PrivateAttr(default=86400)  # 1 day
     _max_tool_memory_seconds: float = PrivateAttr(default=3600)  # 1 hour
+    _events: Optional[EventBus] = PrivateAttr(default=None)
+
+    def set_event_bus(self, events: EventBus) -> None:
+        """Publish tool.accepted and task.done/failed/cancelled on ``events``."""
+        self._events = events
+
+    def _publish(self, kind: str, tool: BackgroundTool, **payload: Any) -> None:
+        if self._events is None or tool.is_idle_tool_call:
+            return
+        self._events.publish(
+            kind,
+            "tool_manager",
+            {
+                "call_id": tool.id,
+                "task_id": tool.tool_id,
+                "name": tool.tool_name,
+                "long_running": tool.is_long_running,
+                **payload,
+            },
+            correlation_id=tool.id,
+        )
 
     def set_loop(
         self,
@@ -162,6 +184,7 @@ class BackgroundToolManager(BaseModel):
             arguments=_safe_load_obj(tool_call_routine.args_json_str),
         )
         self._tools[background_tool.tool_id] = background_tool
+        self._publish("tool.accepted", background_tool)
 
         if is_long_running:
             # Queued before the task exists, so it always reaches listeners ahead of the final notification.
@@ -193,17 +216,20 @@ class BackgroundToolManager(BaseModel):
             if error == "Tool cancelled":
                 background_tool.status = ToolState.CANCELLED
                 logger.debug(f"Background tool cancelled: {background_tool.tool_name} (id={background_tool.id})")
+                self._publish("task.cancelled", background_tool, reason="cancelled")
             else:
                 background_tool.status = ToolState.FAILED
                 logger.debug(
                     f"Background tool failed: {background_tool.tool_name} (id={background_tool.id}): {background_tool.error}"
                 )
+                self._publish("task.failed", background_tool, error=error)
             background_tool.error = result["error"]
 
         else:
             background_tool.result = result
             background_tool.status = ToolState.COMPLETED
             logger.debug(f"Background tool completed: {background_tool.tool_name} (id={background_tool.id})")
+            self._publish("task.done", background_tool, result=result)
 
         await self._notification_queue.put(background_tool.get_notification())
         logger.debug(f"Queued notification for tool: {background_tool.tool_name} (id={background_tool.id})")

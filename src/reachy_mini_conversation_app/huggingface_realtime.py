@@ -7,6 +7,7 @@ import random
 import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
+from pathlib import Path
 from collections import deque
 from collections.abc import Callable
 
@@ -40,6 +41,7 @@ from reachy_mini_conversation_app.config import (
     parse_hf_realtime_url,
     get_hf_connection_selection,
 )
+from reachy_mini_conversation_app.events import EventBus, JsonlTrace
 from reachy_mini_conversation_app.prompts import (
     get_session_voice,
     get_session_language,
@@ -53,11 +55,13 @@ from reachy_mini_conversation_app.gestures import (
     fetch_optimized_model_in_background,
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
+from reachy_mini_conversation_app.dispatcher import InjectMode, AnnouncementDispatcher
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
     ACCESSORY_PERSONALITY_TOOL_NAME,
     ToolSpec,
     ToolDependencies,
+    _safe_load_obj,
     get_tool_specs,
 )
 from reachy_mini_conversation_app.conversation_handler import (
@@ -85,6 +89,8 @@ _LONG_RUNNING_ACCEPTED_NOTE: Final[str] = (
     "Running in the background. Its result will arrive later as a separate message; keep talking with the user "
     "meanwhile. task_cancel with this task_id stops it."
 )
+# From speech-to-speech's start-and-notify guidance, so injected text is not taken as the user's.
+BACKGROUND_EVENT_MARKER: Final[str] = "[background event, not said by the user]"
 # A microphone frame that cannot be sent for this long means a dead link.
 AUDIO_SEND_TIMEOUT_S: Final[float] = 5.0
 # The gesture model loads this long after the first reply has finished playing, checked at this interval.
@@ -123,6 +129,11 @@ class HFNativeRateAudioPCM(TypedDict):
 
     type: Literal["audio/pcm"]
     rate: None
+
+
+def _long_running_result_text(tool_name: str, result: dict[str, Any]) -> str:
+    """Tell the model a background task finished, for it to pass on."""
+    return f"Task '{tool_name}' finished: {json.dumps(result)} Tell the user briefly."
 
 
 def _native_rate_audio_pcm() -> HFNativeRateAudioPCM:
@@ -215,6 +226,24 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         # Background tool manager
         self.tool_manager = BackgroundToolManager()
+
+        # Tool-call lifecycle and conversation state, for the announcement dispatcher and traces.
+        self.events = EventBus()
+        self.tool_manager.set_event_bus(self.events)
+        self._event_trace: JsonlTrace | None = None
+        if config.EVENT_TRACE_PATH:
+            self._event_trace = JsonlTrace(Path(config.EVENT_TRACE_PATH))
+            self.events.subscribe(self._event_trace)
+        # Off: a finished long-running tool is announced as soon as the current response is done.
+        self.dispatcher: AnnouncementDispatcher | None = None
+        if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
+            self.dispatcher = AnnouncementDispatcher(
+                self.events,
+                self.inject,
+                playback_estimate=self._playback_end_estimate,
+                quiet_gap_s=config.ANNOUNCEMENT_QUIET_GAP_MS / 1000,
+            )
+        self._last_user_item_id: str | None = None
 
         # Response-in-progress guard: the Realtime API only allows one active
         # response per conversation at a time.  A dedicated worker task
@@ -373,6 +402,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if listening != self._movement_listening:
             self._movement_listening = listening
             self.deps.movement_manager.set_listening(listening)
+            self.events.publish(
+                "conv.user_speaking",
+                "handler",
+                {"on": listening, "server": self._server_speech, "local": self._local_speech},
+            )
 
         self._report_vad()
 
@@ -430,6 +464,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._reply_audio_ends_at = 0.0
         if self._playback_interrupted:
             return
+        self.events.publish("conv.playback", "handler", {"until": time.monotonic()})
         self._playback_interrupted = True
         self.playback_gain = 0.0
         self._report_vad()
@@ -949,6 +984,28 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
         await self._pending_responses.put(kwargs)
 
+    async def inject(self, text: str, mode: InjectMode = "speak", marker: str = BACKGROUND_EVENT_MARKER) -> None:
+        """Add ``text`` as a marked user item; ``speak`` also asks for a response, ``context`` only informs.
+
+        No per-response instructions: they would replace the session's persona. Raises if no session is open.
+        """
+        if not self.connection:
+            raise RuntimeError("inject: no active session")
+        await self.connection.conversation.item.create(
+            item={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"{marker} {text}" if marker else text}],
+            },
+        )
+        if mode == "speak":
+            self._mark_activity("background_event")
+            await self._safe_response_create()
+
+    def _playback_end_estimate(self) -> float:
+        """Monotonic time the assistant audio received so far should finish playing."""
+        return max(self._reply_audio_ends_at, self.playback_until)
+
     async def interrupt(self) -> None:
         """Stop playback and cancel the response still being generated."""
         await self._interrupt_playback(cancel_response_id=self._active_response_id)
@@ -1134,7 +1191,16 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         try:
             if completed_tool.is_long_running and completed_tool.status != ToolState.RUNNING:
-                await self._announce_long_running_result(completed_tool.tool_name, tool_result_for_model)
+                if self.dispatcher is None:
+                    await self._announce_long_running_result(completed_tool.tool_name, tool_result_for_model)
+                    return
+                await self.output_queue.put(
+                    AdditionalOutputs({"role": "assistant", "content": json.dumps(tool_result_for_model)})
+                )
+                self.dispatcher.enqueue(
+                    _long_running_result_text(completed_tool.tool_name, tool_result_for_model),
+                    correlation_id=completed_tool.id,
+                )
                 return
 
             send_result_to_model = not completed_tool.is_idle_tool_call
@@ -1258,22 +1324,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if not self.connection:
             logger.warning("Connection closed before announcing background tool '%s'", tool_name)
             return
-        await self.connection.conversation.item.create(
-            item={
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {
-                        "type": "input_text",
-                        # Marker from speech-to-speech's start-and-notify guidance, so tool text is not taken as the user's.
-                        "text": (
-                            f"[background event, not said by the user] Task '{tool_name}' finished: "
-                            f"{json.dumps(result)} Tell the user briefly."
-                        ),
-                    }
-                ],
-            },
-        )
+        await self.inject(_long_running_result_text(tool_name, result), "context")
         self._mark_activity("tool_result_ready")
         await self.output_queue.put(AdditionalOutputs({"role": "assistant", "content": json.dumps(result)}))
         await self._safe_response_create()
@@ -1323,12 +1374,16 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 pass
 
             response_sender_task: asyncio.Task[None] | None = None
+            dispatcher_task: asyncio.Task[None] | None = None
             try:
+                self.events.bind_loop(asyncio.get_running_loop())
                 # Start the background tool manager
                 self.tool_manager.start_up(tool_callbacks=[self._handle_tool_result])
 
                 # Start the response sender worker
                 response_sender_task = asyncio.create_task(self._response_sender_loop(), name="response-sender")
+                if self.dispatcher is not None:
+                    dispatcher_task = asyncio.create_task(self.dispatcher.run(), name="announcement-dispatcher")
                 await self._send_startup_greeting_prompt()
 
                 async for event in self.connection:
@@ -1351,6 +1406,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         if event.response_id in self._discarded_response_ids:
                             continue
                         self.deps.movement_manager.set_speaking(False)
+                        self.events.publish("conv.playback", "handler", {"until": self._playback_end_estimate()})
                         logger.debug("response completed")
 
                     if event.type == "response.output_text.delta":
@@ -1367,6 +1423,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._response_done_event.clear()
                         self._response_started_or_rejected_event.set()
                         self._last_speech_start_time = None  # reset for new response
+                        self.events.publish(
+                            "conv.response", "handler", {"state": "created", "response_id": event.response.id}
+                        )
                         if self._nfc_transition and not self._explicit_response_pending:
                             logger.info("NFC transition: cancelling VAD auto-response")
                             try:
@@ -1391,6 +1450,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._start_loading_gestures()
                         self._response_done_event.set()
                         self._response_started_or_rejected_event.set()
+                        self.events.publish("conv.playback", "handler", {"until": self._playback_end_estimate()})
+                        self.events.publish(
+                            "conv.response",
+                            "handler",
+                            {
+                                "state": "cancelled"
+                                if getattr(event.response, "status", None) == "cancelled"
+                                else "done",
+                                "response_id": event.response.id,
+                            },
+                        )
                         if self._nfc_transition and not self._nfc_speech_done_event.is_set():
                             self._nfc_speech_done_event.set()
                             logger.info("NFC transition: welcome speech done, switch can proceed")
@@ -1434,6 +1504,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             continue
 
                         self._turn_user_done_at = time.perf_counter()
+                        self._last_user_item_id = getattr(event, "item_id", None)
                         self._turn_response_created_at = None
                         self._turn_first_audio_at = None
                         self._in_flight_tool_calls.clear()
@@ -1524,6 +1595,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             )
                             continue
 
+                        self.events.publish(
+                            "tool.requested",
+                            "handler",
+                            {
+                                "call_id": call_id,
+                                "name": tool_name,
+                                "args": _safe_load_obj(args_json_str),
+                                "response_id": self._tool_call_response_id,
+                                "turn_id": self._last_user_item_id,
+                            },
+                            correlation_id=call_id,
+                        )
                         self._in_flight_tool_calls.add(call_id)
                         tool = core_tools.get_tools().get(tool_name)
                         background_tool = await self.tool_manager.start_tool(
@@ -1583,8 +1666,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             finally:
                 self.connection = None
                 self._reset_listening()
+                if self._active_response_id is not None:
+                    self.events.publish(
+                        "conv.response", "handler", {"state": "cancelled", "response_id": self._active_response_id}
+                    )
                 self._active_response_id = None
                 self._audio_response_id = None
+                if dispatcher_task is not None:
+                    dispatcher_task.cancel()
+                    try:
+                        await dispatcher_task
+                    except asyncio.CancelledError:
+                        pass
                 # Stop the response sender worker.
                 if response_sender_task is not None:
                     response_sender_task.cancel()
@@ -1686,6 +1779,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         await self.tool_manager.shutdown()
 
         await self._cancel_partial_transcript_task()
+        if self._event_trace is not None:
+            self._event_trace.close()
 
         if self.connection:
             try:

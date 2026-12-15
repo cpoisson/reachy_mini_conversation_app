@@ -1996,3 +1996,115 @@ async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(mo
     session = handler.connection.session.update.await_args.kwargs["session"]
     assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
     assert "instructions" not in session
+
+
+def _dispatcher_handler(monkeypatch: Any) -> HuggingFaceRealtimeHandler:
+    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", True)
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_long_running_result_goes_to_the_dispatcher_when_enabled(monkeypatch: Any) -> None:
+    """With the dispatcher on, a finished long tool is queued for the next silence instead of spoken now."""
+    handler = _dispatcher_handler(monkeypatch)
+    note = ToolNotification(
+        id="c1",
+        tool_name="set_timer",
+        is_idle_tool_call=False,
+        status=ToolState.COMPLETED,
+        is_long_running=True,
+        result={"label": "pasta"},
+    )
+
+    await handler._handle_tool_result(note)
+
+    assert handler.dispatcher is not None
+    [item] = handler.dispatcher.pending
+    assert item.correlation_id == "c1" and '"label": "pasta"' in item.text
+    handler.connection.conversation.item.create.assert_not_awaited()
+    assert handler._pending_responses.empty()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_long_running_tool_is_not_announced_by_the_dispatcher(monkeypatch: Any) -> None:
+    """A cancelled timer reaches the dispatcher already closed, so nothing is queued."""
+    handler = _dispatcher_handler(monkeypatch)
+    handler.events.publish("task.cancelled", "tool_manager", {"task_id": "t1"}, correlation_id="c1")
+    note = ToolNotification(
+        id="c1",
+        tool_name="set_timer",
+        is_idle_tool_call=False,
+        status=ToolState.CANCELLED,
+        is_long_running=True,
+        error="Tool cancelled",
+    )
+
+    await handler._handle_tool_result(note)
+
+    assert handler.dispatcher is not None and handler.dispatcher.pending == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "responds"), [("speak", True), ("context", False)])
+async def test_inject_adds_a_marked_item_and_responds_only_to_speak(mode: Any, responds: bool) -> None:
+    """Speak adds the item and a response.create without instructions; context only adds the item."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+
+    await handler.inject("The pasta timer is done.", mode)
+
+    item = handler.connection.conversation.item.create.await_args.kwargs["item"]
+    assert item["content"][0]["text"] == f"{hf_mod.BACKGROUND_EVENT_MARKER} The pasta timer is done."
+    assert (handler._pending_responses.get_nowait() == {}) if responds else handler._pending_responses.empty()
+
+
+@pytest.mark.asyncio
+async def test_inject_without_a_session_raises() -> None:
+    """The dispatcher keeps its item when there is no session to inject into."""
+    with pytest.raises(RuntimeError):
+        await _plain_handler().inject("hello")
+
+
+@pytest.mark.asyncio
+async def test_session_publishes_tool_calls_and_conversation_state(monkeypatch: Any) -> None:
+    """Tool calls and speech/response state reach the bus, tied to the user's turn and the response."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("input_audio_buffer.speech_started"),
+            _FakeEvent("input_audio_buffer.speech_stopped"),
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="timer", item_id="turn-1"),
+            _FakeEvent("response.created"),
+            _FakeEvent(
+                "response.function_call_arguments.done",
+                name="set_timer",
+                arguments='{"seconds": 5}',
+                call_id="c1",
+                response_id="response-1",
+            ),
+            _FakeEvent("response.done"),
+        ),
+    )
+    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {})
+    monkeypatch.setattr(
+        type(handler.tool_manager), "start_tool", AsyncMock(return_value=SimpleNamespace(tool_id="set_timer-c1"))
+    )
+    seen: list[Any] = []
+    handler.events.subscribe(seen.append)
+
+    await handler._run_realtime_session()
+
+    kinds = [e.kind for e in seen]
+    assert [e.payload["on"] for e in seen if e.kind == "conv.user_speaking"] == [True, False]
+    requested = next(e for e in seen if e.kind == "tool.requested")
+    assert requested.payload == {
+        "call_id": "c1",
+        "name": "set_timer",
+        "args": {"seconds": 5},
+        "response_id": "response-1",
+        "turn_id": "turn-1",
+    }
+    assert [e.payload["state"] for e in seen if e.kind == "conv.response"] == ["created", "done"]
+    assert "conv.playback" in kinds

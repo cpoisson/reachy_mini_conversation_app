@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from reachy_mini_conversation_app.events import Event, EventBus
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     ToolProgress,
@@ -573,3 +574,50 @@ class TestNotificationQueue:
         n = manager._notification_queue.get_nowait()
         assert n.status == ToolState.FAILED
         assert "RuntimeError: oops" in (n.error or "")
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle events
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "cancel", "final_kind"),
+    [({"done": True}, False, "task.done"), (None, False, "task.failed"), ({"done": True}, True, "task.cancelled")],
+)
+async def test_tool_lifecycle_is_published(result: dict[str, Any] | None, cancel: bool, final_kind: str) -> None:
+    """A started tool publishes tool.accepted, then one final task event, all tied to its call id."""
+    bus = EventBus()
+    events: list[Event] = []
+    bus.subscribe(events.append)
+    manager = BackgroundToolManager()
+    manager.set_event_bus(bus)
+    routine = _make_routine(
+        tool_name="set_timer", result=result, error=None if result else ValueError("bad"), delay=0.05 if cancel else 0
+    )
+
+    tool = await manager.start_tool("call-1", routine, is_idle_tool_call=False, is_long_running=True)
+    if cancel:
+        await asyncio.sleep(0)
+        await manager.cancel_tool(tool.tool_id)
+    assert tool._task is not None
+    await tool._task
+
+    assert [e.kind for e in events] == ["tool.accepted", final_kind]
+    assert all(e.correlation_id == "call-1" and e.payload["task_id"] == tool.tool_id for e in events)
+    assert events[0].payload["long_running"] is True
+
+
+@pytest.mark.asyncio
+async def test_idle_tool_calls_publish_nothing() -> None:
+    """Idle behaviour never reaches the model, so it stays off the bus."""
+    bus = EventBus()
+    events: list[Event] = []
+    bus.subscribe(events.append)
+    manager = BackgroundToolManager()
+    manager.set_event_bus(bus)
+    tool = await manager.start_tool("call-1", _make_routine(), is_idle_tool_call=True)
+    assert tool._task is not None
+    await tool._task
+    assert events == []
