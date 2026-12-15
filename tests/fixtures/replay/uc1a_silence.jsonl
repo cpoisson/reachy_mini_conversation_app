@@ -1,0 +1,2 @@
+{"id": "uc1a_silence-00", "kind": "tool.accepted", "source": "fixture", "ts": {"mono": 1000.0, "wall": 1800000000.0}, "correlation_id": "c1", "priority": "normal", "expires_at": null, "payload": {"call_id": "c1", "task_id": "k1", "name": "set_timer", "long_running": true}}
+{"id": "uc1a_silence-01", "kind": "task.done", "source": "fixture", "ts": {"mono": 1001.0, "wall": 1800000001.0}, "correlation_id": "c1", "priority": "normal", "expires_at": null, "payload": {"call_id": "c1", "task_id": "k1", "name": "set_timer", "long_running": true, "result": {"done": true}}}
