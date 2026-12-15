@@ -1,6 +1,6 @@
 """Delegated requests, run on the task backend the task manager chose and followed outside the realtime session.
 
-The task manager hands a ``delegate`` call here with its backend (see :mod:`task_backends`): a ``local`` reply,
+The task manager hands a ``delegate`` call here with its backend (see :mod:`tasks.backends.config`): a ``local`` reply,
 one chat completion on an ``openai`` backend, or a ``task-api`` service. On a task-API backend the request is
 posted (``POST /tasks``, task id = the tool call id, with the rule's ``profile`` and ``repo`` and the Talker's
 ``kind``), and its server-sent event stream is followed on the app's event loop, resumed with ``Last-Event-ID``
@@ -20,7 +20,7 @@ whose answer has arrived but was not spoken yet publishes ``task.withdrawn``, wh
 Requests are stored in SQLite, in the timers' file: a running one is re-attached to its stream after an app
 restart (or closed if it went stale meanwhile), tasks a task-API service runs but the store lost are adopted
 (``GET /tasks?state=running``), and an answer no handler could announce yet (backend restart) is announced by the
-next handler (see :meth:`DelegationClient.unannounced`); the dispatcher's ``announce.heard`` or a final
+next handler (see :meth:`DelegationClient.unannounced`); the announcer's ``announce.heard`` or a final
 ``announce.dropped`` closes it. Every method runs on the app's event loop.
 """
 

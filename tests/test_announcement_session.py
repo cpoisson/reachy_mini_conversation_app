@@ -1,4 +1,4 @@
-"""The announcement dispatcher wired to the real handler and response sender, against a scripted server."""
+"""The announcer wired to the real handler and response sender, against a scripted server."""
 
 import json
 import time
@@ -129,7 +129,7 @@ def _client(server: ScriptedServer) -> Any:
 
 
 def _configure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Dispatcher on with a 50 ms quiet gap, in a conversation too; no instructions, tools specs, greeting or gestures."""
+    """Announcer on with a 50 ms quiet gap, in a conversation too; no instructions, tools specs, greeting or gestures."""
     monkeypatch.setattr(config, "ANNOUNCER_ENABLED", True)
     monkeypatch.setattr(config, "ANNOUNCEMENT_QUIET_GAP_MS", 50)
     monkeypatch.setattr(config, "ANNOUNCEMENT_CONVERSATION_GAP_MS", 50)
@@ -143,7 +143,7 @@ def _configure(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def handler(monkeypatch: pytest.MonkeyPatch) -> HuggingFaceRealtimeHandler:
-    """Build a handler with the dispatcher on and a 50 ms quiet gap, ready to run sessions."""
+    """Build a handler with the announcer on and a 50 ms quiet gap, ready to run sessions."""
     _configure(monkeypatch)
     built = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
     monkeypatch.setattr(type(built.tool_manager), "shutdown", AsyncMock())
@@ -1000,13 +1000,13 @@ async def test_app_stop_traces_the_session_close_and_tool_cancels_as_shutdown(
 
 @pytest.fixture
 def backend() -> FakeTaskApi:
-    """Provide a decision backend knowing no task."""
+    """Provide a task-API service knowing no task."""
     return FakeTaskApi()
 
 
 @pytest.fixture
 def delegating_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: FakeTaskApi) -> App:
-    """Provide the app with a delegate client on the fake decision backend, and the delegate tool registered."""
+    """Provide the app with a delegate client on the fake task-API service, and the delegate tool registered."""
     _configure(monkeypatch)
     tools: dict[str, Tool] = {"delegate": Delegate()}
     monkeypatch.setattr(core_tools, "get_tools", lambda: tools)

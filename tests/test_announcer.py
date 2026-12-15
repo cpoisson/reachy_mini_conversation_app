@@ -1,4 +1,4 @@
-"""Announcement announcer timing, driven by a fake clock and a fake handler (timer scenarios)."""
+"""Announcer timing, driven by a fake clock and a fake handler (timer scenarios)."""
 
 from collections.abc import Callable
 
@@ -118,7 +118,7 @@ def robot(bus: EventBus) -> FakeHandler:
 
 @pytest.fixture
 def announcer(bus: EventBus, robot: FakeHandler) -> Announcer:
-    """Provide a announcer with a 600 ms quiet gap, in a conversation too, and two retries."""
+    """Provide an announcer with a 600 ms quiet gap, in a conversation too, and two retries."""
     return Announcer(bus, robot.inject, quiet_gap_s=0.6, conversation_gap_s=0.6, max_retries=2)
 
 

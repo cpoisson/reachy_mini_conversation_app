@@ -71,7 +71,7 @@ class ToolDependencies:
     pending_nfc_write: "dict[str, str] | None" = None  # {"code", "personality"} waiting for a blank tag
     recently_written_codes: "set[str]" = field(default_factory=set)  # written but not yet welcomed
     # Creates the tasks set_timer and delegate start, on the app's timer scheduler or a task backend; kept across
-    # backend restarts. Its backends are set only with the announcement dispatcher on.
+    # backend restarts. Its backends are set only with the announcer on.
     tasks: TaskManager | None = None
 
 

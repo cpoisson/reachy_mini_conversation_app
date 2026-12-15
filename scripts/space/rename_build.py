@@ -67,7 +67,7 @@ def set_project_metadata(build: Path, sha: str) -> None:
     replace_once(
         pyproject,
         'description = ""',
-        'description = "Reasoner Experiment: the Reachy Mini conversation app with an announcement dispatcher"',
+        'description = "Reasoner Experiment: the Reachy Mini conversation app with an announcer"',
     )
     replace_once(pyproject, "reachy-mini-conversation-app = ", "reachy-mini-reasoner-experiment = ")
 

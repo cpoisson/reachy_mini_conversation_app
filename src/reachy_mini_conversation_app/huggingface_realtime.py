@@ -299,7 +299,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # Background tool manager
         self.tool_manager = BackgroundToolManager()
 
-        # Tool-call lifecycle and conversation state, for the announcement dispatcher and traces.
+        # Tool-call lifecycle and conversation state, for the announcer and traces.
         self.events = events or EventBus()
         self.tool_manager.set_event_bus(self.events)
         # Off: a finished long-running tool is announced as soon as the current response is done.
@@ -1294,7 +1294,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self.events.publish("conv.playback", "handler", payload)
 
     async def _playback_watch_loop(self) -> None:
-        """Republish the playback estimate when it moves, so a trace holds what the dispatcher decided on."""
+        """Republish the playback estimate when it moves, so a trace holds what the announcer decided on."""
         while True:
             until = self._playback_end_estimate()
             if abs(until - self._published_playback_until) > _PLAYBACK_PUBLISH_STEP_S:

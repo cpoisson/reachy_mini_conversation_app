@@ -83,7 +83,7 @@ def test_policy_counts_on_fixture(name: str) -> None:
 
 
 def test_latency_runs_from_the_first_eligible_gap() -> None:
-    """The baseline waits for a response to end; the dispatcher sends within a tick of the gap."""
+    """The baseline waits for a response to end; the announcer sends within a tick of the gap."""
     by_policy = {r.policy: r for r in replay_trace(load_trace(FIXTURES / "uc1d_barge_in.jsonl"))}
     assert by_policy["baseline"].latency_max_s == pytest.approx(5.0, abs=0.1)
     assert by_policy["announcer"].latency_max_s == pytest.approx(0.0, abs=0.1)

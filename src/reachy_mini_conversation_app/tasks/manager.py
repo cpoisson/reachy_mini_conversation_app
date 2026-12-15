@@ -44,7 +44,7 @@ class TimerRequest:
 
 @dataclass(frozen=True)
 class DelegatedRequest:
-    """A self-contained request to delegate; ``kind`` is the Talker's hint, one of ``task_backends.KINDS``."""
+    """A self-contained request to delegate; ``kind`` is the Talker's hint, one of ``config.KINDS``."""
 
     text: str
     language: str

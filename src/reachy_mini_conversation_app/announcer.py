@@ -1,4 +1,4 @@
-"""Announcement dispatcher: the one place that decides when the robot speaks on its own.
+"""Announcer: the one place that decides when the robot speaks on its own.
 
 It follows conversation state from the event bus (user speech, open user turn, active response,
 estimated playback end) and sends a queued announcement only once the user is silent, their last
@@ -46,7 +46,7 @@ class InjectOutcome:
 # (text, mode, announcement id) -> outcome; the id comes back on the response it creates.
 Inject = Callable[[str, InjectMode, str], Awaitable[InjectOutcome]]
 
-SOURCE = "dispatcher"
+SOURCE = "dispatcher"  # its former name, kept: the source of its events in traces
 DEFAULT_QUIET_GAP_S = 0.6
 # Used instead of the quiet gap while the user spoke or the robot answered within the conversation window:
 # someone who pauses mid-conversation often goes on, and would cut the announcement off.

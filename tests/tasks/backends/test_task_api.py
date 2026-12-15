@@ -1,4 +1,4 @@
-"""The decision backend client against an in-memory backend speaking HTTP API v0."""
+"""The delegation client against an in-memory service speaking the task API."""
 
 import time
 import asyncio

@@ -2009,7 +2009,7 @@ def _announcer_handler(monkeypatch: Any) -> HuggingFaceRealtimeHandler:
 
 @pytest.mark.asyncio
 async def test_long_running_result_goes_to_the_announcer_when_enabled(monkeypatch: Any) -> None:
-    """With the dispatcher on, a finished long tool is queued for the next silence instead of spoken now."""
+    """With the announcer on, a finished long tool is queued for the next silence instead of spoken now."""
     handler = _announcer_handler(monkeypatch)
     note = ToolNotification(
         id="c1",
@@ -2031,7 +2031,7 @@ async def test_long_running_result_goes_to_the_announcer_when_enabled(monkeypatc
 
 @pytest.mark.asyncio
 async def test_cancelled_long_running_tool_is_not_announced_by_the_announcer(monkeypatch: Any) -> None:
-    """A cancelled timer reaches the dispatcher already closed, so nothing is queued."""
+    """A cancelled timer reaches the announcer already closed, so nothing is queued."""
     handler = _announcer_handler(monkeypatch)
     handler.events.publish("task.cancelled", "tool_manager", {"task_id": "t1"}, correlation_id="c1")
     note = ToolNotification(
@@ -2096,7 +2096,7 @@ async def test_inject_speak_declines_while_a_response_request_is_queued() -> Non
 
 @pytest.mark.asyncio
 async def test_inject_without_a_session_raises() -> None:
-    """The dispatcher keeps its item when there is no session to inject into."""
+    """The announcer keeps its item when there is no session to inject into."""
     with pytest.raises(RuntimeError):
         await _plain_handler().inject("hello")
 

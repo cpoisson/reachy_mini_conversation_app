@@ -6,7 +6,7 @@ every announcement it sends is scored against the conversation state the trace d
 
 The replay is open loop: the trace never reacts to a simulated announcement, except that an
 announcement is cut off when the user starts speaking, as the handler does. Each announcement is
-given a synthetic response and playback so that the dispatcher, which waits for them, can go on.
+given a synthetic response and playback so that the announcer, which waits for them, can go on.
 """
 
 import json
@@ -221,7 +221,7 @@ class AnnouncerPolicy(Policy):
     """The real :class:`Announcer`, fed the trace's events through a bus on the simulated clock."""
 
     def __init__(self, replay: "Replay", *, revalidate: bool) -> None:
-        """Without ``revalidate`` the dispatcher never hears of cancels or expiry, so it sends stale items."""
+        """Without ``revalidate`` the announcer never hears of cancels or expiry, so it sends stale items."""
         super().__init__(replay)
         self._revalidate = revalidate
         self._bus = EventBus(clock=replay.clock)
@@ -229,7 +229,7 @@ class AnnouncerPolicy(Policy):
         self._items: dict[str, Item] = {}
 
     def on_event(self, event: Event) -> None:
-        """Pass the dispatcher the events it subscribes to."""
+        """Pass the announcer the events it subscribes to."""
         if event.kind in _ANNOUNCER_KINDS or (self._revalidate and event.kind in _CLOSING_KINDS):
             self._bus.publish(
                 event.kind,
@@ -251,7 +251,7 @@ class AnnouncerPolicy(Policy):
         self._items[announcement.id] = item
 
     async def step(self) -> None:
-        """Let the dispatcher decide."""
+        """Let the announcer decide."""
         await self._announcer.pump()
 
     async def _inject(self, text: str, mode: InjectMode, item_id: str) -> InjectOutcome:

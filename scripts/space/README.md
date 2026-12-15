@@ -6,7 +6,7 @@ colorTo: blue
 sdk: static
 pinned: false
 license: apache-2.0
-short_description: Conversation app test build with a speech dispatcher
+short_description: Conversation app test build with an announcer
 tags:
   - reachy_mini
   - reachy_mini_python_app
@@ -30,11 +30,11 @@ It installs next to the conversation app without replacing it: the package is
 
 | Setting | Default here | Upstream default |
 |---|---|---|
-| `ANNOUNCEMENT_DISPATCHER_ENABLED` | on | off |
+| `ANNOUNCER_ENABLED` (formerly `ANNOUNCEMENT_DISPATCHER_ENABLED`) | on | off |
 | `EVENT_TRACE_PATH` | `events.jsonl` in the app's settings directory | none |
 | Settings directory | `~/.config/reachy_mini/reasoner_experiment` | `~/.config/reachy_mini/conversation_app` |
 
-Set `ANNOUNCEMENT_DISPATCHER_ENABLED=0` in the settings directory's `.env` to compare with the behaviour of
+Set `ANNOUNCER_ENABLED=0` in the settings directory's `.env` to compare with the behaviour of
 pollen-robotics/reachy_mini_conversation_app#619.
 
 ## Credits
