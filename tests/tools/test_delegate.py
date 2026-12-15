@@ -10,6 +10,7 @@ from reachy_mini_conversation_app.events import EventBus
 from reachy_mini_conversation_app.delegation import DelegationClient
 from reachy_mini_conversation_app.profile_store import write_profile
 from reachy_mini_conversation_app.tools.delegate import Delegate
+from reachy_mini_conversation_app.profile_toolsets import write_profile_tool_override
 from reachy_mini_conversation_app.tools.core_tools import (
     CURRENT_TOOL_CALL,
     ToolCall,
@@ -21,14 +22,28 @@ from reachy_mini_conversation_app.tools.task_status import TaskStatus
 
 
 @pytest.mark.parametrize(
-    ("url", "dispatcher", "offered"),
-    [("http://backend.test", True, True), (None, True, False), ("http://backend.test", False, False)],
+    ("url", "dispatcher", "explicit", "offered"),
+    [
+        ("http://backend.local", True, None, True),
+        (None, True, None, False),
+        ("http://backend.local", False, None, False),
+        ("http://backend.local", True, ["dance"], False),
+        ("http://backend.local", True, ["dance", "delegate"], True),
+        (None, True, ["dance", "delegate"], False),
+    ],
 )
 def test_delegate_is_offered_only_with_a_backend_and_the_dispatcher(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str | None, dispatcher: bool, offered: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str | None,
+    dispatcher: bool,
+    explicit: list[str] | None,
+    offered: bool,
 ) -> None:
-    """Unset URL or dispatcher off: the tool list stays the baseline."""
+    """Unset URL or dispatcher off: the baseline tool list. An explicit tool list decides for its profile."""
     write_profile("probe", tmp_path / "probe", "hello", ["dance"])
+    if explicit is not None:
+        write_profile_tool_override("probe", explicit, tmp_path)
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "probe")
     monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", tmp_path)
     monkeypatch.setattr(config_mod.config, "INSTANCE_PATH", tmp_path)
@@ -52,7 +67,7 @@ async def test_delegate_hands_the_call_off_and_tasks_can_be_listed_and_cancelled
     """The call id becomes the task id; task_status lists it running, task_cancel sends DELETE."""
     backend = FakeDecisionBackend()
     client = DelegationClient(
-        tmp_path / "timers.sqlite3", EventBus(), "http://backend.test", "secret", transport=backend.transport
+        tmp_path / "timers.sqlite3", EventBus(), "http://backend.local", "secret", transport=backend.transport
     )
     deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), delegation=client)
     call = ToolCall("call-1")
@@ -67,6 +82,10 @@ async def test_delegate_hands_the_call_off_and_tasks_can_be_listed_and_cancelled
         await asyncio.sleep(0.01)
     status = await TaskStatus()(deps, tool_manager=MagicMock(get_all_tools=MagicMock(return_value=[])))
     cancelled = await TaskCancel()(deps, tool_id="call-1", tool_manager=MagicMock())
+    for _ in range(100):
+        if backend.deletes:
+            break
+        await asyncio.sleep(0.01)
 
     assert result == {"status": "delegated", "task_id": "call-1"}
     assert call.handed_off

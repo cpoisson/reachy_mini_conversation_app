@@ -15,12 +15,12 @@ class Delegate(Tool):
 
     name = "delegate"
     description = (
-        "Hand a request to your backend assistant. Use it for anything your other tools cannot do: questions "
-        "that need knowledge, research or reasoning, and actions outside the robot. Write `task` as a "
-        "self-contained request in the user's language, with the details from the conversation it needs. "
-        "Say a short lead-in such as 'let me check', then keep talking: the answer is given to you to tell the user "
-        "when it arrives. If the user rephrases or corrects a request still pending, call delegate again with "
-        "`replaces` set to that request's task_id."
+        "Hand a request to your backend assistant. Use it only for questions that need current or external facts, "
+        "real reasoning or research, or actions outside the robot; answer simple conversation yourself. Write "
+        "`task` so it stands alone, in the user's language: resolve 'it' and 'that', and include the names, places, "
+        "dates and units from the conversation. Say one short lead-in ('let me check') and don't guess the answer: "
+        "it will be given to you to say. To correct a pending request, call again with `replaces` set to its task_id "
+        "(from this call's result or task_status)."
     )
     parameters_schema = {
         "type": "object",

@@ -185,6 +185,9 @@ DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S = 10.0
 # up to this long after its due time; later it is dropped as stale. Also bounds how long an announcement can wait.
 # 0 means never stale.
 DEFAULT_TIMER_STALE_AFTER_S = 600.0
+# A delegated request is worth answering for this long after it was asked: sent to the backend as its deadline,
+# and an answer not spoken by then is dropped. 0 means never stale.
+DEFAULT_DELEGATE_STALE_AFTER_S = 300.0
 
 
 def _env_non_negative(name: str, default: float) -> float:
@@ -410,6 +413,7 @@ class Config:
     EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
     DECISION_BACKEND_URL = os.getenv("DECISION_BACKEND_URL") or None
     DECISION_BACKEND_TOKEN = os.getenv("DECISION_BACKEND_TOKEN") or None
+    DELEGATE_STALE_AFTER_S = _env_non_negative("DELEGATE_STALE_AFTER_S", DEFAULT_DELEGATE_STALE_AFTER_S)
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
 
     logger.debug(
@@ -546,6 +550,7 @@ def refresh_runtime_config_from_env() -> None:
     config.EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
     config.DECISION_BACKEND_URL = os.getenv("DECISION_BACKEND_URL") or None
     config.DECISION_BACKEND_TOKEN = os.getenv("DECISION_BACKEND_TOKEN") or None
+    config.DELEGATE_STALE_AFTER_S = _env_non_negative("DELEGATE_STALE_AFTER_S", DEFAULT_DELEGATE_STALE_AFTER_S)
 
 
 # Files the app writes into its instance directory, migrated once when the

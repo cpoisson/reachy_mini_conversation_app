@@ -217,9 +217,17 @@ def run(
         logger.info("Timers kept in %s", timers_path)
         if config.DECISION_BACKEND_URL:
             # Pending requests share the timers' file, so an app restart re-attaches to them.
-            delegation = DelegationClient(
-                timers_path, events, config.DECISION_BACKEND_URL, config.DECISION_BACKEND_TOKEN
-            )
+            backend = (config.DECISION_BACKEND_URL, config.DECISION_BACKEND_TOKEN)
+            try:
+                delegation = DelegationClient(
+                    timers_path, events, *backend, stale_after_s=config.DELEGATE_STALE_AFTER_S
+                )
+            except sqlite3.Error as e:
+                logger.warning("Delegation store unusable (%s); requests will not survive an app restart", e)
+                delegation = DelegationClient(
+                    ":memory:", events, *backend, stale_after_s=config.DELEGATE_STALE_AFTER_S
+                )
+            # Read once: changing the URL or token takes an app restart.
             logger.info("Delegating to the decision backend at %s", config.DECISION_BACKEND_URL)
 
     deps = ToolDependencies(

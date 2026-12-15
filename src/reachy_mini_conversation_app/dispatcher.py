@@ -3,9 +3,9 @@
 It follows conversation state from the event bus (user speech, open user turn, active response,
 estimated playback end) and sends a queued announcement only once the user is silent, their last
 turn has been answered, no response is active and playback has ended plus a quiet gap. Each item
-is rechecked just before sending (its task cancelled or superseded, or expired). Its response is
-recognised by the announcement id it carries; if that response is cancelled or fails, or its
-playback is interrupted, the item is queued again.
+is rechecked just before sending (its task cancelled or superseded, its result withdrawn, or
+expired). Its response is recognised by the announcement id it carries; if that response is
+cancelled or fails, or its playback is interrupted, the item is queued again.
 """
 
 import uuid
@@ -120,6 +120,7 @@ class AnnouncementDispatcher:
                 "tool.accepted",
                 "task.cancelled",
                 "task.superseded",
+                "task.withdrawn",
             },
         )
 
@@ -344,8 +345,9 @@ class AnnouncementDispatcher:
         else:
             task_id = payload.get("task_id")
             call_id = event.correlation_id or (self._task_ids.get(task_id) if isinstance(task_id, str) else None)
+            superseded = event.kind == "task.superseded" or payload.get("reason") == "superseded"
             if call_id is not None:
-                self._close(call_id, "superseded" if event.kind == "task.superseded" else "cancelled")
+                self._close(call_id, "superseded" if superseded else "cancelled")
         self._wake.set()
 
     def _on_response(self, payload: dict[str, object], now: float) -> None:

@@ -391,11 +391,13 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
         # No reader: the tool cannot run, so never offer it even if a profile lists it.
         tool_names.remove(ACCESSORY_PERSONALITY_TOOL_NAME)
 
-    # Offered to every profile while a decision backend is configured: it takes what no other tool does.
-    if delegation_enabled() and DELEGATE_TOOL_NAME not in tool_names:
+    # Offered by default while a decision backend is configured, unless the profile's tools were set explicitly;
+    # never without one, since it could not run.
+    if not delegation_enabled():
+        if DELEGATE_TOOL_NAME in tool_names:
+            tool_names.remove(DELEGATE_TOOL_NAME)
+    elif DELEGATE_TOOL_NAME not in tool_names and read_profile_tool_override(profile, instance_path) is None:
         tool_names.append(DELEGATE_TOOL_NAME)
-    elif not delegation_enabled() and DELEGATE_TOOL_NAME in tool_names:
-        tool_names.remove(DELEGATE_TOOL_NAME)
 
     if config.AUTOLOAD_EXTERNAL_TOOLS:
         discovered_external_tools = list_tool_module_names(config.TOOLS_DIRECTORY)

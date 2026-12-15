@@ -109,6 +109,16 @@ AUDIO_SEND_TIMEOUT_S: Final[float] = 5.0
 # A timer announced this long after its due time says how late it is (rang during a restart, or held by
 # a long conversation); below it, the announcement is on time.
 _TIMER_LATE_S: Final[float] = 10.0
+# A delegated answer spoken this long after the request reminds the user what they asked.
+_DELEGATION_RECALL_S: Final[float] = 60.0
+# What the robot can say about a failed delegated request; the raw error stays in logs and the trace.
+_DELEGATION_FAILURES: Final[dict[str, str]] = {
+    "unreachable": "you could not reach your backend",
+    "rejected": "your backend refused the request",
+    "lost": "your backend lost the request (it restarted), so the user can ask again",
+    "timeout": "no answer came in time",
+    "error": "it could not be done",
+}
 # The gesture model loads this long after the first reply has finished playing, checked at this interval.
 _GESTURE_LOAD_MARGIN_S: Final[float] = 0.5
 _GESTURE_LOAD_POLL_S: Final[float] = 0.25
@@ -157,18 +167,27 @@ def _timer_announcement_text(timer: Timer, late_s: float) -> str:
     text = _long_running_result_text(TIMER_TOOL_NAME, timer.result())
     if late_s < _TIMER_LATE_S:
         return text
-    ago = f"{round(late_s)} s" if late_s < 120 else f"{round(late_s / 60)} min"
-    return f"{text} It rang {ago} ago: say so."
+    return f"{text} It rang {_ago(late_s)} ago: say so."
 
 
-def _delegation_announcement_text(delegation: Delegation) -> str:
-    """Tell the model what came of a request it delegated, for it to say in one to three sentences."""
-    if delegation.outcome == "done" and delegation.speakable:
-        return f"The answer to the request {delegation.text!r} arrived: {delegation.speakable} Tell the user."
+def _ago(seconds: float) -> str:
+    return f"{round(seconds)} s" if seconds < 120 else f"{round(seconds / 60)} min"
+
+
+def _delegation_announcement_text(delegation: Delegation, asked_s_ago: float) -> str:
+    """Tell the model what came of a request it delegated; one asked a while ago is recalled first."""
+    if asked_s_ago < _DELEGATION_RECALL_S:
+        request = f"The request {delegation.text!r}"
+    else:
+        request = f"Earlier ({_ago(asked_s_ago)} ago) the user asked: {delegation.text!r}. That request"
+    if delegation.outcome == "done":
+        if delegation.speakable:
+            return f"{request} has its answer: {delegation.speakable} Tell the user."
+        return f"{request} is done. Tell the user briefly."
     if delegation.speakable:
-        return f"The request {delegation.text!r} failed: {delegation.speakable} Tell the user."
-    error = delegation.error or "no answer"
-    return f"The request {delegation.text!r} failed ({error}). Tell the user in one sentence."
+        return f"{request} failed: {delegation.speakable} Tell the user."
+    reason = _DELEGATION_FAILURES.get(delegation.failure or "error", _DELEGATION_FAILURES["error"])
+    return f"{request} failed: {reason}. Tell the user in one sentence."
 
 
 def _native_rate_audio_pcm() -> HFNativeRateAudioPCM:
@@ -1121,13 +1140,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._announce_delegation(delegation)
 
     def _announce_delegation(self, delegation: Delegation) -> None:
-        """Queue what came of a delegated request, under its call id."""
-        if self.dispatcher is None:
+        """Queue what came of a delegated request, under its call id, until it goes stale."""
+        delegations = self.deps.delegation
+        if self.dispatcher is None or delegations is None:
             return
+        remaining = delegations.seconds_until_stale(delegation)
         self.dispatcher.enqueue(
-            _delegation_announcement_text(delegation), correlation_id=delegation.task_id, task_id=delegation.task_id
+            _delegation_announcement_text(delegation, time.time() - delegation.created_at),
+            correlation_id=delegation.task_id,
+            task_id=delegation.task_id,
+            # Past it, a stale drop is final: the answer is closed, not announced by a later handler.
+            expires_at=None if remaining is None else self.events.clock() + remaining,
+            render=lambda: _delegation_announcement_text(delegation, time.time() - delegation.created_at),
         )
-        outcome = {"outcome": delegation.outcome, "speakable": delegation.speakable, "error": delegation.error}
+        outcome = {"outcome": delegation.outcome, "speakable": delegation.speakable, "failure": delegation.failure}
         self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": json.dumps(outcome)}))
 
     def _resolve_announce(self, outcome: InjectOutcome) -> None:

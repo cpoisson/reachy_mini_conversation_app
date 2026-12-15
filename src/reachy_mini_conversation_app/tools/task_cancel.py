@@ -66,7 +66,7 @@ class TaskCancel(Tool):
 
         delegation = deps.delegation.get(tool_id) if deps.delegation is not None else None
         if deps.delegation is not None and delegation is not None:
-            if await deps.delegation.cancel(tool_id) is None:
+            if deps.delegation.cancel(tool_id) is None:
                 status = delegation.outcome or delegation.state
                 return {
                     "status": status,
