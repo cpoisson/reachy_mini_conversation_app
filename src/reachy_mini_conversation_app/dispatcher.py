@@ -2,10 +2,16 @@
 
 It follows conversation state from the event bus (user speech, open user turn, active response,
 estimated playback end) and sends a queued announcement only once the user is silent, their last
-turn has been answered, no response is active and playback has ended plus a quiet gap. Each item
-is rechecked just before sending (its task cancelled or superseded, its result withdrawn, or
-expired). Its response is recognised by the announcement id it carries; if that response is
-cancelled or fails, or its playback is interrupted, the item is queued again.
+turn has been answered, no response is active and playback has ended plus a quiet gap. The gap is
+longer while a conversation is going on. Each item is rechecked just before sending (its task
+cancelled or superseded, its result withdrawn, or expired). Its response is recognised by the
+announcement id it carries; if that response is cancelled or fails, or its playback is interrupted,
+the item is queued again. A cut-off spends a retry only once the user heard a second or so of it;
+cut sooner, its input is taken back out of the conversation, so the model does not know what the
+user never heard. A high-priority item is never dropped for retries, and after two counted cut-offs
+the robot shows it is waiting to speak and holds the item for a longer silence. A queued item the
+conversation already told the user about (see :meth:`AnnouncementDispatcher.heard_in_conversation`)
+is not said again.
 """
 
 import uuid
@@ -42,7 +48,16 @@ Inject = Callable[[str, InjectMode, str], Awaitable[InjectOutcome]]
 
 SOURCE = "dispatcher"
 DEFAULT_QUIET_GAP_S = 0.6
+# Used instead of the quiet gap while the user spoke or the robot answered within the conversation window:
+# someone who pauses mid-conversation often goes on, and would cut the announcement off.
+DEFAULT_CONVERSATION_GAP_S = 2.0
+DEFAULT_CONVERSATION_WINDOW_S = 10.0
+# A cut-off counts as an attempt only after this much of the announcement's audio played.
+DEFAULT_HEARD_AFTER_S = 1.0
+# Silence a high-priority item waits for once the cue was shown.
+DEFAULT_CUED_GAP_S = 4.0
 DEFAULT_MAX_RETRIES = 2
+_CUE_AFTER_CUTS = 2
 # A turn the server never answers (no response, no empty transcript) stops blocking after this long,
 # counted from the end of the user's speech.
 DEFAULT_TURN_TIMEOUT_S = 10.0
@@ -59,11 +74,17 @@ class Announcement:
     render: Callable[[], str] | None = None  # rebuilds ``text`` just before it is sent
     task_id: str | None = None
     mode: InjectMode = "speak"
-    priority: Priority = "normal"
+    priority: Priority = "normal"  # high and urgent are never dropped for retries
     expires_at: float | None = None
     attempts: int = 0
+    cut_unheard: bool = False  # sent and cut off before the user heard it
     enqueued_at: float = 0.0
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    @property
+    def persistent(self) -> bool:
+        """Whether cut-offs never drop it: only its expiry or its task closing does."""
+        return PRIORITY_RANK[self.priority] >= PRIORITY_RANK["high"]
 
 
 class _Phase(Enum):
@@ -81,16 +102,32 @@ class AnnouncementDispatcher:
         inject: Inject,
         *,
         can_create: Callable[[], bool] = lambda: True,
+        cue: Callable[[], None] = lambda: None,
+        retract: Callable[[str], None] = lambda _item_id: None,
         quiet_gap_s: float = DEFAULT_QUIET_GAP_S,
+        conversation_gap_s: float = DEFAULT_CONVERSATION_GAP_S,
+        conversation_window_s: float = DEFAULT_CONVERSATION_WINDOW_S,
+        heard_after_s: float = DEFAULT_HEARD_AFTER_S,
+        cued_gap_s: float = DEFAULT_CUED_GAP_S,
         max_retries: int = DEFAULT_MAX_RETRIES,
         turn_timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
     ) -> None:
-        """Follow ``bus``; ``can_create`` reports whether the handler has no response request of its own pending."""
+        """Follow ``bus``; ``can_create`` reports whether the handler has no response request of its own pending.
+
+        ``cue`` shows the user, without words, that the robot is waiting to say something. ``retract`` takes the
+        input of an announcement (by id) that was cut off unheard back out of the conversation.
+        """
         self._bus = bus
         self._clock = bus.clock
         self._inject = inject
         self._can_create = can_create
+        self._cue = cue
+        self._retract = retract
         self.quiet_gap_s = quiet_gap_s
+        self.conversation_gap_s = conversation_gap_s
+        self.conversation_window_s = conversation_window_s
+        self.heard_after_s = heard_after_s
+        self.cued_gap_s = cued_gap_s
         self.max_retries = max_retries
         self.turn_timeout_s = turn_timeout_s
 
@@ -98,12 +135,14 @@ class AnnouncementDispatcher:
         self._in_flight: Announcement | None = None
         self._phase = _Phase.SENT
         self._in_flight_response_id: str | None = None
+        self._audio_from: float | None = None  # when the in-flight response's audio started playing
 
         self._user_speaking = False
         self._turn_open = False
         self._active_response_id: str | None = None
         self._response_active = False
         self._quiet_since = float("-inf")
+        self._conversation_at = float("-inf")  # last user speech, turn or response other than an announcement
         self._playback_until = 0.0
         self._task_ids: OrderedDict[str, str] = OrderedDict()  # task id -> call id, from tool.accepted
         # call id -> "cancelled" or "superseded", for tasks closed before their announcement was heard
@@ -117,6 +156,7 @@ class AnnouncementDispatcher:
                 "conv.turn",
                 "conv.response",
                 "conv.playback",
+                "conv.audio_started",
                 "tool.accepted",
                 "task.cancelled",
                 "task.superseded",
@@ -168,6 +208,14 @@ class AnnouncementDispatcher:
         self._wake.set()
         return item
 
+    def heard_in_conversation(self, task_id: str, *, by: str) -> None:
+        """Mark heard the queued announcement of ``task_id`` cut off unheard: a reply to the user told them instead."""
+        item = next((item for item in self._queue if item.task_id == task_id and item.cut_unheard), None)
+        if item is None:
+            return
+        self._queue.remove(item)
+        self._publish("announce.heard", item, via="user_turn", by=by)
+
     def close(self, reason: str) -> None:
         """Stop following the bus and drop what is queued or in flight with ``reason`` (restart, shutdown).
 
@@ -210,7 +258,7 @@ class AnnouncementDispatcher:
         if not self._queue:
             return
         item = self._queue[0]
-        if item.mode == "speak" and not self._may_speak(now):
+        if item.mode == "speak" and not self._may_speak(now, item):
             return
         self._queue.pop(0)
         if item.mode == "speak":
@@ -250,7 +298,7 @@ class AnnouncementDispatcher:
         if item not in self._queue:
             self._queue_item(item, first=True)
 
-    def _may_speak(self, now: float) -> bool:
+    def _may_speak(self, now: float, item: Announcement) -> bool:
         if self._user_speaking or self._response_active:
             return False
         if self._turn_open:
@@ -258,7 +306,13 @@ class AnnouncementDispatcher:
                 return False
             logger.info("User turn unanswered for %.0f s; no longer waiting for it", self.turn_timeout_s)
             self._turn_open = False
-        if now < max(self._quiet_since, self._playback_until) + self.quiet_gap_s:
+        in_conversation = now - self._conversation_at < self.conversation_window_s
+        # Cut off unheard, a high-priority item goes at the first gap after the reply to the user's turn.
+        retry_now = item.persistent and item.cut_unheard
+        gap = self.conversation_gap_s if in_conversation and not retry_now else self.quiet_gap_s
+        if item.persistent and item.attempts >= _CUE_AFTER_CUTS:
+            gap = max(gap, self.cued_gap_s)
+        if now < max(self._quiet_since, self._playback_until) + gap:
             return False
         return self._can_create()
 
@@ -287,6 +341,7 @@ class AnnouncementDispatcher:
         self._in_flight = item
         self._phase = _Phase.SPEAKING
         self._in_flight_response_id = response_id
+        self._audio_from = None
         self._publish("announce.sent", item, response_id=response_id, text=item.text)
 
     def _heard(self) -> None:
@@ -296,7 +351,19 @@ class AnnouncementDispatcher:
         self._in_flight = None
         self._publish("announce.heard", item, response_id=self._in_flight_response_id)
 
-    def _interrupt(self, reason: str, *, counts: bool = True) -> None:
+    def _cut(self, reason: str, now: float) -> None:
+        """Re-queue the item in flight the user cut off; it spends a retry only if they heard enough of it."""
+        played_s = 0.0 if self._audio_from is None else max(0.0, now - self._audio_from)
+        if played_s < self.heard_after_s:
+            item = self._in_flight
+            self._interrupt("cut_before_heard", counts=False, played_s=round(played_s, 3))
+            if item is not None:
+                item.cut_unheard = True
+                self._retract(item.id)
+        else:
+            self._interrupt(reason, played_s=round(played_s, 3))
+
+    def _interrupt(self, reason: str, *, counts: bool = True, **extra: object) -> None:
         """Re-queue the item in flight; only a cut-off the user could hear (``counts``) spends a retry."""
         item = self._in_flight
         if item is None:
@@ -304,12 +371,15 @@ class AnnouncementDispatcher:
         self._in_flight = None
         if counts:
             item.attempts += 1
-        if item.attempts > self.max_retries:
-            self._publish("announce.interrupted", item, reason=reason, requeued=False)
+        if item.attempts > self.max_retries and not item.persistent:
+            self._publish("announce.interrupted", item, reason=reason, requeued=False, **extra)
             self._publish("announce.dropped", item, reason="retries_exhausted")
             return
-        self._publish("announce.interrupted", item, reason=reason, requeued=True, counted=counts)
+        self._publish("announce.interrupted", item, reason=reason, requeued=True, counted=counts, **extra)
         self._queue_item(item, first=True)
+        if counts and item.persistent and item.attempts == _CUE_AFTER_CUTS:
+            self._publish("announce.cue", item)
+            self._cue()
 
     def _close(self, call_id: str, reason: str) -> None:
         self._closed_ids[call_id] = reason
@@ -324,7 +394,9 @@ class AnnouncementDispatcher:
             if not speaking and self._user_speaking:
                 self._quiet_since = now
             self._user_speaking = speaking
+            self._conversation_at = now
         elif event.kind == "conv.turn":
+            self._conversation_at = now
             self._turn_open = payload.get("state") == "open"
             if not self._turn_open:
                 self._quiet_since = max(self._quiet_since, now)
@@ -335,7 +407,17 @@ class AnnouncementDispatcher:
             if isinstance(until, (int, float)):
                 self._playback_until = float(until)
             if payload.get("interrupted") and self._in_flight is not None and self._phase is not _Phase.SENT:
-                self._interrupt("playback_interrupted")
+                self._cut("playback_interrupted", now)
+        elif event.kind == "conv.audio_started":
+            at = payload.get("at")
+            response_id = payload.get("response_id")
+            if (
+                self._in_flight is not None
+                and response_id is not None
+                and response_id == self._in_flight_response_id
+                and isinstance(at, (int, float))
+            ):
+                self._audio_from = float(at)
         elif event.kind == "tool.accepted":
             task_id = payload.get("task_id")
             if isinstance(task_id, str) and event.correlation_id is not None:
@@ -354,6 +436,8 @@ class AnnouncementDispatcher:
         state = payload.get("state")
         response_id = payload.get("response_id")
         response_id = response_id if isinstance(response_id, str) else None
+        if payload.get("announce_item_id") is None:
+            self._conversation_at = now
         if state == "created":
             self._response_active = True
             self._active_response_id = response_id
@@ -380,6 +464,8 @@ class AnnouncementDispatcher:
             self._phase = _Phase.PLAYING
         elif payload.get("reason") == "session_closed":
             self._interrupt("session_closed", counts=False)
+        elif state == "cancelled":
+            self._cut("response_cancelled", now)
         else:
             self._interrupt(f"response_{state}")
 

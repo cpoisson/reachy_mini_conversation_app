@@ -34,6 +34,7 @@ class FakeHandler:
         self.next_status: InjectStatus = "created"
         self.during_inject: Callable[[], None] | None = None
         self._responses = 0
+        self._announcements: dict[str, str | None] = {}  # response id -> announcement id
 
     async def inject(self, text: str, mode: InjectMode, item_id: str) -> InjectOutcome:
         """Record what the dispatcher sent and answer like the server would."""
@@ -53,19 +54,29 @@ class FakeHandler:
             self.bus.publish("conv.turn", "handler", {"state": "open"})
 
     def response_created(self, item_id: str | None = None) -> str:
-        """Report a new response, answering any open turn, and return its id."""
+        """Report a new response, answering any open turn unless it is an announcement, and return its id."""
         self._responses += 1
         response_id = f"resp-{self._responses}"
+        self._announcements[response_id] = item_id
         self.bus.publish(
             "conv.response", "handler", {"state": "created", "response_id": response_id, "announce_item_id": item_id}
         )
-        self.bus.publish("conv.turn", "handler", {"state": "answered", "response_id": response_id})
+        if item_id is None:
+            self.bus.publish("conv.turn", "handler", {"state": "answered", "response_id": response_id})
         return response_id
+
+    def audio_started(self, response_id: str) -> None:
+        """Report the response's audio starting to play now."""
+        self.bus.publish("conv.audio_started", "handler", {"response_id": response_id, "at": self.bus.clock()})
 
     def response_done(self, response_id: str, *, state: str = "done", playback_s: float = 0.0) -> None:
         """Report a response ending, with its audio playing for ``playback_s`` more."""
         self.bus.publish("conv.playback", "handler", {"until": self.bus.clock() + playback_s})
-        self.bus.publish("conv.response", "handler", {"state": state, "response_id": response_id})
+        self.bus.publish(
+            "conv.response",
+            "handler",
+            {"state": state, "response_id": response_id, "announce_item_id": self._announcements.get(response_id)},
+        )
 
     def user_turn(self, clock: FakeClock, *, speech_s: float = 1.0, playback_s: float = 1.0) -> None:
         """Play a user turn and the robot's answer to it."""
@@ -106,8 +117,8 @@ def robot(bus: EventBus) -> FakeHandler:
 
 @pytest.fixture
 def dispatcher(bus: EventBus, robot: FakeHandler) -> AnnouncementDispatcher:
-    """Provide a dispatcher with a 600 ms quiet gap and two retries."""
-    return AnnouncementDispatcher(bus, robot.inject, quiet_gap_s=0.6, max_retries=2)
+    """Provide a dispatcher with a 600 ms quiet gap, in a conversation too, and two retries."""
+    return AnnouncementDispatcher(bus, robot.inject, quiet_gap_s=0.6, conversation_gap_s=0.6, max_retries=2)
 
 
 def _announce_kinds(events: list[Event]) -> list[str]:
@@ -252,7 +263,8 @@ async def test_barge_in_that_cancels_the_announcement_requeues_it_until_heard(
     clock.advance(1.0)
     await dispatcher.pump()
     first_response = _last_response_id(events)
-    clock.advance(0.5)
+    robot.audio_started(first_response)
+    clock.advance(1.5)
 
     robot.user_speaking(True)  # barge-in: the server cancels the response
     robot.response_done(first_response, state="cancelled")
@@ -281,7 +293,8 @@ async def test_barge_in_that_cancels_the_announcement_requeues_it_until_heard(
         "announce.heard",
     ]
     interrupted = next(e for e in events if e.kind == "announce.interrupted")
-    assert interrupted.payload["reason"] == "response_cancelled" and interrupted.payload["requeued"] is True
+    assert (interrupted.payload["reason"], interrupted.payload["requeued"]) == ("response_cancelled", True)
+    assert interrupted.payload["played_s"] == 1.5
 
 
 @pytest.mark.asyncio
@@ -318,9 +331,10 @@ async def test_interrupted_playback_or_failed_response_requeues(
     clock.advance(1.0)
     await dispatcher.pump()
     response_id = _last_response_id(events)
+    robot.audio_started(response_id)
     if ending == "playback":
         robot.response_done(response_id, playback_s=2.0)
-        clock.advance(0.5)
+        clock.advance(1.0)
         robot.bus.publish("conv.playback", "handler", {"until": clock.now, "interrupted": True})
     else:
         robot.response_done(response_id, state="failed")
@@ -391,11 +405,13 @@ async def test_busy_handler_keeps_the_item_without_counting_an_attempt(
 async def test_repeated_barge_ins_drop_the_announcement_after_max_retries(
     dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
 ) -> None:
-    """An announcement cut off more than max_retries times is dropped."""
+    """An announcement cut off more than max_retries times, each time after a second of it, is dropped."""
     dispatcher.enqueue("pasta timer done")
     for _ in range(3):
         clock.advance(1.0)
         await dispatcher.pump()
+        robot.audio_started(_last_response_id(events))
+        clock.advance(1.0)
         robot.response_done(_last_response_id(events), state="cancelled")
     assert len(robot.injected) == 3
     assert dispatcher.pending == []
@@ -577,3 +593,154 @@ async def test_session_close_does_not_spend_a_retry(
         {"state": "cancelled", "response_id": _last_response_id(events), "reason": "session_closed"},
     )
     assert [item.attempts for item in dispatcher.pending] == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("played_s", "counted"), [(None, False), (0.9, False), (1.0, True)])
+async def test_a_cut_off_counts_only_once_a_second_of_it_was_heard(
+    dispatcher: AnnouncementDispatcher,
+    robot: FakeHandler,
+    clock: FakeClock,
+    events: list[Event],
+    played_s: float | None,
+    counted: bool,
+) -> None:
+    """Cancelled before its audio started, or within the first second of it, the announcement is sent again freely."""
+    dispatcher.enqueue("pasta timer done")
+    clock.advance(1.0)
+    await dispatcher.pump()
+    response_id = _last_response_id(events)
+    clock.advance(0.3)
+    if played_s is not None:
+        robot.audio_started(response_id)
+        clock.advance(played_s)
+    robot.user_speaking(True)
+    robot.response_done(response_id, state="cancelled")
+
+    interrupted = next(e for e in events if e.kind == "announce.interrupted")
+    reason = "response_cancelled" if counted else "cut_before_heard"
+    assert (interrupted.payload["reason"], interrupted.payload["counted"]) == (reason, counted)
+    assert [item.attempts for item in dispatcher.pending] == [int(counted)]
+
+
+async def _cut_after_send(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event], *, heard_s: float
+) -> None:
+    """Wait until the announcement goes out, then let the user cut it off after ``heard_s`` of its audio."""
+    sent = len(robot.injected)
+    while len(robot.injected) == sent:
+        clock.advance(0.1)
+        await dispatcher.pump()
+    response_id = _last_response_id(events)
+    robot.audio_started(response_id)
+    clock.advance(heard_s)
+    robot.user_speaking(True)
+    robot.response_done(response_id, state="cancelled")
+    clock.advance(1.0)
+    robot.user_speaking(False)
+    robot.response_done(robot.response_created(), playback_s=1.0)
+
+
+@pytest.mark.asyncio
+async def test_high_priority_item_is_never_dropped_and_cues_the_user_once(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """A timer heard and cut off again and again stays queued; after two cuts the cue plays once, then it waits longer."""
+    cues: list[float] = []
+    dispatcher._cue = lambda: cues.append(clock.now)
+    dispatcher.enqueue("pasta timer done", correlation_id="call-1", priority="high")
+    for _ in range(5):
+        await _cut_after_send(dispatcher, robot, clock, events, heard_s=1.5)
+    assert [item.attempts for item in dispatcher.pending] == [5]
+    assert "announce.dropped" not in _announce_kinds(events)
+    assert len(cues) == 1 and _announce_kinds(events).count("announce.cue") == 1
+    cue = next(e for e in events if e.kind == "announce.cue")
+    assert (cue.correlation_id, cue.payload["attempt"]) == ("call-1", 2)
+
+    # The robot's reply to the user ended 1 s after their speech; the held timer waits the cued gap after it.
+    clock.advance(1.0 + dispatcher.cued_gap_s - 0.1)
+    await dispatcher.pump()
+    assert len(robot.injected) == 5
+    clock.advance(0.2)
+    await dispatcher.pump()
+    assert len(robot.injected) == 6
+    await _play_out(dispatcher, robot, clock, events, playback_s=1.0)
+    assert _announce_kinds(events)[-1] == "announce.heard"
+
+
+@pytest.mark.asyncio
+async def test_gap_is_longer_in_a_conversation_than_when_idle(
+    bus: EventBus, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """2 s of silence after a turn within the conversation window; 600 ms when only announcements were heard."""
+    dispatcher = AnnouncementDispatcher(bus, robot.inject)
+    robot.user_turn(clock, playback_s=1.0)
+    dispatcher.enqueue("pasta timer done")
+    clock.advance(1.0 + 1.9)  # playback ended 1.9 s ago
+    await dispatcher.pump()
+    assert len(robot.injected) == 0
+    clock.advance(0.2)
+    await dispatcher.pump()
+    assert len(robot.injected) == 1
+    clock.advance(5.0)
+    robot.response_done(_last_response_id(events), playback_s=3.0)
+    clock.advance(3.0)  # the announcement played; the user's turn is now more than 10 s old
+    await dispatcher.pump()
+    dispatcher.enqueue("tea timer done")
+    clock.advance(0.5)
+    await dispatcher.pump()
+    assert len(robot.injected) == 1
+    clock.advance(0.2)
+    await dispatcher.pump()
+    assert len(robot.injected) == 2
+
+
+@pytest.mark.asyncio
+async def test_unheard_cut_off_is_retracted_and_a_high_priority_item_retries_at_the_quiet_gap(
+    bus: EventBus, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """Cut before its audio: taken back, then sent the quiet gap after the reply to the user, not the conversation gap."""
+    retracted: list[str] = []
+    dispatcher = AnnouncementDispatcher(bus, robot.inject, retract=retracted.append)
+    item = dispatcher.enqueue("pasta timer done", priority="high")
+    clock.advance(1.0)
+    await dispatcher.pump()
+    robot.user_speaking(True)
+    robot.response_done(_last_response_id(events), state="cancelled")
+    assert retracted == [item.id]
+
+    clock.advance(1.0)
+    robot.user_speaking(False)
+    robot.response_done(robot.response_created(), playback_s=1.0)
+    clock.advance(1.0 + 0.5)
+    await dispatcher.pump()
+    assert len(robot.injected) == 1
+    clock.advance(0.2)
+    await dispatcher.pump()
+    assert len(robot.injected) == 2
+
+    robot.audio_started(_last_response_id(events))
+    clock.advance(1.5)
+    robot.user_speaking(True)
+    robot.response_done(_last_response_id(events), state="cancelled")
+    assert retracted == [item.id]  # heard for 1.5 s: it stays in the conversation
+
+
+@pytest.mark.asyncio
+async def test_only_an_announcement_cut_off_unheard_can_be_heard_in_the_conversation(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """A queued item never sent stays queued; once cut off unheard, a reply telling the user settles it."""
+    dispatcher.enqueue("pasta timer done", task_id="timer-1", correlation_id="call-1")
+    dispatcher.heard_in_conversation("timer-1", by="task_status")
+    assert len(dispatcher.pending) == 1
+
+    clock.advance(1.0)
+    await dispatcher.pump()
+    robot.response_done(_last_response_id(events), state="cancelled")
+    dispatcher.heard_in_conversation("timer-1", by="task_status")
+    assert dispatcher.pending == []
+    heard = [e for e in events if e.kind == "announce.heard"]
+    assert [(e.payload["via"], e.payload["by"], e.correlation_id) for e in heard] == [
+        ("user_turn", "task_status", "call-1")
+    ]

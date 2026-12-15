@@ -1,3 +1,4 @@
+import re
 import json
 import math
 import time
@@ -52,6 +53,7 @@ from reachy_mini_conversation_app.prompts import (
 )
 from reachy_mini_conversation_app.gestures import (
     GestureKind,
+    GestureMove,
     GestureLibrary,
     prepare_gesture_session,
     fetch_optimized_model_in_background,
@@ -68,12 +70,13 @@ from reachy_mini_conversation_app.tools.core_tools import (
     _safe_load_obj,
     get_tool_specs,
 )
+from reachy_mini_conversation_app.dance_emotion_moves import emotions_library
 from reachy_mini_conversation_app.conversation_handler import (
     FINISH_SPEAKING_TIMEOUT_S,
     VADStatus,
     ConversationHandler,
 )
-from reachy_mini_conversation_app.tools.tool_constants import ToolState
+from reachy_mini_conversation_app.tools.tool_constants import ToolState, SystemTool
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     ToolCallRoutine,
     ToolNotification,
@@ -124,6 +127,12 @@ _GESTURE_LOAD_MARGIN_S: Final[float] = 0.5
 _GESTURE_LOAD_POLL_S: Final[float] = 0.25
 # A gesture that follows another starts this long after it, so the movement loop has let the first one go.
 _GESTURE_GAP_S: Final[float] = 0.15
+# Played once when the user keeps cutting off a timer announcement, so they see the robot has something to say.
+_ANNOUNCEMENT_CUE_MOVE: Final[str] = "attentive1"
+# A reply that names a timer cut off unheard (its label or the word) and says it rang stands for its announcement.
+# A cheap guess in French and English; a task_status call reporting the timer is the stronger signal.
+_TIMER_WORD = re.compile(r"\b(minuteur|minuterie|timer)\b", re.IGNORECASE)
+_RANG_WORD = re.compile(r"\b(sonn\w*|fini\w*|termin\w*|écoul\w*|rang|done|finished|went off|is up)\b", re.IGNORECASE)
 # Server-measured stage timings the speech-to-speech backend attaches to response.done.
 _TURN_LATENCY_METADATA_KEY: Final[str] = "speech_to_speech.turn_latency"
 
@@ -294,7 +303,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.events,
                 self.inject,
                 can_create=self._can_create_response,
+                cue=self._play_announcement_cue,
+                retract=self._retract_announcement,
                 quiet_gap_s=config.ANNOUNCEMENT_QUIET_GAP_MS / 1000,
+                conversation_gap_s=config.ANNOUNCEMENT_CONVERSATION_GAP_MS / 1000,
+                conversation_window_s=config.ANNOUNCEMENT_CONVERSATION_WINDOW_S,
+                heard_after_s=config.ANNOUNCEMENT_HEARD_MS / 1000,
                 turn_timeout_s=config.ANNOUNCEMENT_TURN_TIMEOUT_S,
             )
             if deps.timers is not None:
@@ -344,6 +358,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._active_response_id: str | None = None
         self._audio_response_id: str | None = None
         self._discarded_response_ids: deque[str] = deque(maxlen=32)
+        self._announcement_response_ids: deque[str | None] = deque(maxlen=32)
+        # (announcement id, id of the input item its create added): the one in flight, to take back if unheard.
+        self._announcement_input: tuple[str, str] | None = None
+        # Client event id -> (item id, announcement id) of each conversation.item.delete awaiting its outcome.
+        self._pending_deletes: dict[str, tuple[str, str]] = {}
+        self._delete_tasks: set[asyncio.Task[None]] = set()
         self._playback_interrupted = False
         # Set once the robot is going to sleep: nothing may cut its last words short.
         self._finishing_speech = False
@@ -1085,9 +1105,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if mode == "context":
             await connection.conversation.item.create(item=item)
             return InjectOutcome("added")
+        item["id"] = f"ann_{uuid.uuid4().hex[:28]}"  # item ids are at most 32 characters
         async with self._response_create_lock:
             if not self._response_sender_idle():
                 return InjectOutcome("busy")
+            self._announcement_input = (item_id, item["id"]) if item_id is not None else None
             outcome: asyncio.Future[InjectOutcome] = asyncio.get_running_loop().create_future()
             self._announce_outcome = outcome
             self._explicit_response_pending = True
@@ -1126,6 +1148,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             _timer_announcement_text(timer, late_s),
             correlation_id=timer.correlation_id,
             task_id=timer.id,
+            priority="high",
             expires_at=self.events.clock() + stale_after_s - late_s if stale_after_s > 0 else None,
             render=lambda: _timer_announcement_text(timer, timers.seconds_past_due(timer)),
         )
@@ -1155,6 +1178,47 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         outcome = {"outcome": delegation.outcome, "speakable": delegation.speakable, "failure": delegation.failure}
         self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": json.dumps(outcome)}))
+
+    def _play_announcement_cue(self) -> None:
+        """Play a short head move; the recorded moves are loaded off the event loop."""
+
+        def play() -> None:
+            try:
+                move = GestureMove(_ANNOUNCEMENT_CUE_MOVE, emotions_library())
+            except Exception as exc:
+                logger.warning("Announcement cue unavailable: %s", exc)
+                return
+            self.deps.movement_manager.play_gesture(move)
+
+        asyncio.get_running_loop().run_in_executor(None, play)
+
+    def _retract_announcement(self, announcement_id: str) -> None:
+        """Delete the input item of an announcement cut off unheard, so the model does not know what the user never heard."""
+        sent, self._announcement_input = self._announcement_input, None
+        connection = self.connection
+        if sent is None or sent[0] != announcement_id or connection is None:
+            return
+        input_item_id = sent[1]
+        event_id = f"delete_{input_item_id}"
+        self._pending_deletes[event_id] = (input_item_id, announcement_id)
+        task = asyncio.create_task(self._delete_item(connection, input_item_id, event_id))
+        self._delete_tasks.add(task)
+        task.add_done_callback(self._delete_tasks.discard)
+
+    async def _delete_item(self, connection: "AsyncRealtimeConnection", item_id: str, event_id: str) -> None:
+        try:
+            await connection.conversation.item.delete(item_id=item_id, event_id=event_id)
+        except (ConnectionClosed, httpx.HTTPError, OSError) as exc:
+            self._item_delete_failed(event_id, str(exc))
+
+    def _item_delete_failed(self, event_id: str, error: str) -> None:
+        item_id, announcement_id = self._pending_deletes.pop(event_id)
+        logger.warning("Could not delete the unheard announcement's item %s: %s", item_id, error)
+        self.events.publish(
+            "conv.item_delete_failed",
+            "handler",
+            {"item_id": item_id, "announce_item_id": announcement_id, "error": error},
+        )
 
     def _resolve_announce(self, outcome: InjectOutcome) -> None:
         if self._announce_outcome is not None and not self._announce_outcome.done():
@@ -1377,6 +1441,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             )
             tool_result = {"error": "No result returned from tool execution"}
             tool_result_for_model = tool_result
+
+        if (
+            self.dispatcher is not None
+            and completed_tool.tool_name == SystemTool.TASK_STATUS.value
+            and isinstance(tool_result, dict)
+        ):
+            # The model now has the outcome of these tasks to tell the user: an announcement cut off unheard would
+            # repeat it.
+            for task in [tool_result, *tool_result.get("finished", [])]:
+                if isinstance(task, dict) and isinstance(task.get("tool_id"), str) and task.get("status") != "running":
+                    self.dispatcher.heard_in_conversation(task["tool_id"], by="task_status")
 
         # Connection may have closed while tool was running
         if not self.connection:
@@ -1645,6 +1720,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             # A response started while the user is still talking is not the answer to their turn.
                             self._set_user_turn("answered", event.response.id)
                         if announce_item_id is not None:
+                            self._announcement_response_ids.append(event.response.id)
                             self._resolve_announce(InjectOutcome("created", response_id=event.response.id))
                         if self._nfc_transition and not self._explicit_response_pending:
                             logger.info("NFC transition: cancelling VAD auto-response")
@@ -1763,11 +1839,36 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._emit_transcript("assistant", event.transcript or "", True)
                         if self.deps.delegation is not None:
                             self.deps.delegation.note_turn("assistant", event.transcript or "")
+                        timers = self.deps.timers
+                        transcript = (event.transcript or "").casefold()
+                        if (
+                            self.dispatcher is not None
+                            and timers is not None
+                            and event.response_id not in self._announcement_response_ids
+                            and _RANG_WORD.search(transcript)
+                        ):
+                            for announcement in self.dispatcher.pending:
+                                timer = timers.get(announcement.task_id or "") if announcement.cut_unheard else None
+                                if timer is not None and (
+                                    _TIMER_WORD.search(transcript)
+                                    or (timer.label and timer.label.casefold() in transcript)
+                                ):
+                                    self.dispatcher.heard_in_conversation(timer.id, by="transcript")
 
                     # Handle audio delta
                     if event.type == "response.output_audio.delta":
                         if event.response_id in self._discarded_response_ids:
                             continue
+                        if event.response_id != self._audio_response_id:
+                            # Played after the audio still queued: a cut-off is measured from here.
+                            self.events.publish(
+                                "conv.audio_started",
+                                "handler",
+                                {
+                                    "response_id": event.response_id,
+                                    "at": max(time.monotonic(), self._reply_audio_ends_at),
+                                },
+                            )
                         self._audio_response_id = event.response_id
                         decoded_pcm_bytes = base64.b64decode(event.delta)
                         decoded_pcm = np.frombuffer(decoded_pcm_bytes, dtype=np.int16).reshape(1, -1)
@@ -1864,10 +1965,23 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
 
                     # server error
+                    if event.type == "conversation.item.deleted":
+                        deleted = self._pending_deletes.pop(f"delete_{event.item_id}", None)
+                        if deleted is not None:
+                            item_id, announcement_id = deleted
+                            self.events.publish(
+                                "conv.item_deleted",
+                                "handler",
+                                {"item_id": item_id, "announce_item_id": announcement_id},
+                            )
+
                     if event.type == "error":
                         err = getattr(event, "error", None)
                         msg = getattr(err, "message", str(err) if err else "unknown error")
                         code = getattr(err, "code", "") or getattr(err, "type", "")
+                        if getattr(err, "event_id", None) in self._pending_deletes:
+                            self._item_delete_failed(str(getattr(err, "event_id")), str(code or msg))
+                            continue
 
                         if code == "conversation_already_has_active_response":
                             # response.create was rejected.  The sender worker
