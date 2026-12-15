@@ -5,6 +5,7 @@ import sys
 import time
 import asyncio
 import logging
+import sqlite3
 import argparse
 import threading
 from typing import TYPE_CHECKING, Any, Optional
@@ -21,6 +22,8 @@ from reachy_mini_conversation_app.utils import (
     log_connection_troubleshooting,
 )
 from reachy_mini_conversation_app.config import resolve_instance_path
+from reachy_mini_conversation_app.events import EventBus, JsonlTrace
+from reachy_mini_conversation_app.timers import TimerScheduler
 
 
 if TYPE_CHECKING:
@@ -195,12 +198,29 @@ def run(
 
     movement_manager = MovementManager(current_robot=robot)
 
+    # One bus, trace and timer store for the whole run: a backend restart replaces the handler, not these.
+    events = EventBus()
+    event_trace = JsonlTrace(Path(config.EVENT_TRACE_PATH)) if config.EVENT_TRACE_PATH else None
+    if event_trace is not None:
+        events.subscribe(event_trace)
+    timers: TimerScheduler | None = None
+    if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
+        timers_path = Path(instance_path) / "timers.sqlite3" if instance_path is not None else ":memory:"
+        try:
+            timers = TimerScheduler(timers_path, events)
+        except sqlite3.Error as e:
+            logger.warning("Timer database %s unusable (%s); timers will not survive an app restart", timers_path, e)
+            timers_path = ":memory:"
+            timers = TimerScheduler(timers_path, events)
+        logger.info("Timers kept in %s", timers_path)
+
     deps = ToolDependencies(
         reachy_mini=robot,
         movement_manager=movement_manager,
         instance_path=instance_path,
         # --no-camera is a hard off; otherwise the persisted vision.* switch decides.
         camera_enabled=not args.no_camera and config.CAMERA_ENABLED,
+        timers=timers,
     )
 
     def build_handler() -> ConversationHandler:
@@ -214,7 +234,7 @@ def run(
             else "Hugging Face session proxy"
         )
         logger.info("Using Hugging Face realtime handler (%s)", transport_label)
-        return HuggingFaceRealtimeHandler(deps, instance_path=instance_path)
+        return HuggingFaceRealtimeHandler(deps, instance_path=instance_path, events=events)
 
     # An accessory already on the head at launch names the personality to start as,
     # read before the first handler is built so it is not applied as a change later.
@@ -393,6 +413,11 @@ def run(
             robot.media.close()
         except Exception as e:
             logger.debug(f"Error closing media during shutdown: {e}")
+
+        if timers is not None:
+            timers.close()
+        if event_trace is not None:
+            event_trace.close()
 
         # prevent connection to keep alive some threads
         robot.client.disconnect()

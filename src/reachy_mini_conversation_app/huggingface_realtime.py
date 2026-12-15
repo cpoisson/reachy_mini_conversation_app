@@ -7,7 +7,6 @@ import random
 import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
-from pathlib import Path
 from collections import deque
 from collections.abc import Callable
 
@@ -42,7 +41,9 @@ from reachy_mini_conversation_app.config import (
     parse_hf_realtime_url,
     get_hf_connection_selection,
 )
-from reachy_mini_conversation_app.events import EventBus, JsonlTrace
+from reachy_mini_conversation_app.events import Event, EventBus
+from reachy_mini_conversation_app.timers import SOURCE as TIMERS_SOURCE
+from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer
 from reachy_mini_conversation_app.prompts import (
     get_session_voice,
     get_session_language,
@@ -103,6 +104,9 @@ _PLAYBACK_WATCH_INTERVAL_S: Final[float] = 0.05
 _RESPONSE_STATES: Final[dict[str | None, str]] = {"cancelled": "cancelled", "failed": "failed", "incomplete": "failed"}
 # A microphone frame that cannot be sent for this long means a dead link.
 AUDIO_SEND_TIMEOUT_S: Final[float] = 5.0
+# A timer announced this long after its due time says how late it is (rang during a restart, or held by
+# a long conversation); below it, the announcement is on time.
+_TIMER_LATE_S: Final[float] = 10.0
 # The gesture model loads this long after the first reply has finished playing, checked at this interval.
 _GESTURE_LOAD_MARGIN_S: Final[float] = 0.5
 _GESTURE_LOAD_POLL_S: Final[float] = 0.25
@@ -144,6 +148,15 @@ class HFNativeRateAudioPCM(TypedDict):
 def _long_running_result_text(tool_name: str, result: dict[str, Any]) -> str:
     """Tell the model a background task finished, for it to pass on."""
     return f"Task '{tool_name}' finished: {json.dumps(result)} Tell the user briefly."
+
+
+def _timer_announcement_text(timer: Timer, late_s: float) -> str:
+    """Tell the model a timer rang, and how long ago if it could not be said on time."""
+    text = _long_running_result_text(TIMER_TOOL_NAME, timer.result())
+    if late_s < _TIMER_LATE_S:
+        return text
+    ago = f"{round(late_s)} s" if late_s < 120 else f"{round(late_s / 60)} min"
+    return f"{text} It rang {ago} ago: say so."
 
 
 def _native_rate_audio_pcm() -> HFNativeRateAudioPCM:
@@ -212,8 +225,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self,
         deps: ToolDependencies,
         instance_path: Optional[str] = None,
+        events: EventBus | None = None,
     ):
-        """Initialize the handler."""
+        """Initialize the handler; ``events`` is the app's bus, which outlives the handler (a new one if None)."""
         super().__init__()
 
         self.deps = deps
@@ -238,14 +252,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self.tool_manager = BackgroundToolManager()
 
         # Tool-call lifecycle and conversation state, for the announcement dispatcher and traces.
-        self.events = EventBus()
+        self.events = events or EventBus()
         self.tool_manager.set_event_bus(self.events)
-        self._event_trace: JsonlTrace | None = None
-        if config.EVENT_TRACE_PATH:
-            self._event_trace = JsonlTrace(Path(config.EVENT_TRACE_PATH))
-            self.events.subscribe(self._event_trace)
         # Off: a finished long-running tool is announced as soon as the current response is done.
         self.dispatcher: AnnouncementDispatcher | None = None
+        self._unsubscribe_timers: Callable[[], None] | None = None
         if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
             self.dispatcher = AnnouncementDispatcher(
                 self.events,
@@ -254,6 +265,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 quiet_gap_s=config.ANNOUNCEMENT_QUIET_GAP_MS / 1000,
                 turn_timeout_s=config.ANNOUNCEMENT_TURN_TIMEOUT_S,
             )
+            if deps.timers is not None:
+                self._unsubscribe_timers = self.events.subscribe(self._on_timer_done, {"task.done"})
+                # Rang while no handler could announce them: during a backend restart, or before an app restart.
+                for timer in deps.timers.unannounced():
+                    self._announce_timer(timer)
+        # Why the current session ends: restart, shutdown, or connection_lost when nobody asked.
+        self._session_close_reason: str | None = None
+        self._session_close_cause: str | None = None
         self._last_user_item_id: str | None = None
         self._user_turn_open = False
         self._published_playback_until = 0.0
@@ -664,7 +683,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Push the current tool list to the live session, if there is one."""
         if self.connection is None:
             return False
-        tool_specs = get_tool_specs()
+        tool_specs = get_tool_specs(deps=self.deps)
         await self.connection.session.update(
             session=RealtimeSessionCreateRequestParam(
                 type="realtime",
@@ -979,6 +998,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except asyncio.QueueEmpty:
                 break
         self._session_restart_requested = True
+        self._session_close_reason = "restart"
+        self._session_close_cause = "personality_changed"
         self._connected_event.clear()
         try:
             await self.connection.close()
@@ -1047,6 +1068,30 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     # Otherwise the next automatic reply would be taken for this create during an NFC transition.
                     self._explicit_response_pending = False
             return result
+
+    def _on_timer_done(self, event: Event) -> None:
+        timers = self.deps.timers
+        if event.source != TIMERS_SOURCE or timers is None:
+            return
+        timer = timers.get(str(event.payload.get("task_id")))
+        if timer is not None:
+            self._announce_timer(timer)
+
+    def _announce_timer(self, timer: Timer) -> None:
+        """Queue a timer's announcement; past ``TIMER_STALE_AFTER_S`` after its due time it is dropped as stale."""
+        timers = self.deps.timers
+        if self.dispatcher is None or timers is None:
+            return
+        late_s = timers.seconds_past_due(timer)
+        stale_after_s = config.TIMER_STALE_AFTER_S
+        self.dispatcher.enqueue(
+            _timer_announcement_text(timer, late_s),
+            correlation_id=timer.correlation_id,
+            task_id=timer.id,
+            expires_at=self.events.clock() + stale_after_s - late_s if stale_after_s > 0 else None,
+            render=lambda: _timer_announcement_text(timer, timers.seconds_past_due(timer)),
+        )
+        self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": json.dumps(timer.result())}))
 
     def _resolve_announce(self, outcome: InjectOutcome) -> None:
         if self._announce_outcome is not None and not self._announce_outcome.done():
@@ -1421,7 +1466,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def _run_realtime_session(self) -> None:
         """Establish and manage a single realtime session."""
-        tool_specs = get_tool_specs()
+        tool_specs = get_tool_specs(deps=self.deps)
         logger.info(
             "Tools to be used in conversation: %s",
             [tool["name"] for tool in tool_specs],
@@ -1454,6 +1499,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
             # Manage events received from the realtime server.
             self.connection = conn
+            self._session_close_reason = None
+            self._session_close_cause = None
+            self.events.publish("conv.session", "handler", {"state": "open"})
             self._active_response_id = None
             self._audio_response_id = None
             self._discarded_response_ids.clear()
@@ -1468,6 +1516,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             playback_watch_task: asyncio.Task[None] | None = None
             try:
                 self.events.bind_loop(asyncio.get_running_loop())
+                if self.deps.timers is not None:
+                    self.deps.timers.start()
                 # Start the background tool manager
                 self.tool_manager.start_up(tool_callbacks=[self._handle_tool_result])
 
@@ -1475,7 +1525,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 response_sender_task = asyncio.create_task(self._response_sender_loop(), name="response-sender")
                 if self.dispatcher is not None:
                     dispatcher_task = asyncio.create_task(self.dispatcher.run(), name="announcement-dispatcher")
-                if self.dispatcher is not None or self._event_trace is not None:
+                if self.dispatcher is not None or config.EVENT_TRACE_PATH:
                     playback_watch_task = asyncio.create_task(self._playback_watch_loop(), name="playback-watch")
                 await self._send_startup_greeting_prompt()
 
@@ -1726,7 +1776,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 deps=self.deps,
                             ),
                             is_idle_tool_call=False,
-                            is_long_running=tool is not None and tool.long_running,
+                            is_long_running=tool is not None and tool.runs_in_background(self.deps),
                         )
 
                         await self.output_queue.put(
@@ -1776,6 +1826,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             await self.output_queue.put(
                                 AdditionalOutputs({"role": "assistant", "content": f"[error] {msg}"})
                             )
+            except asyncio.CancelledError:
+                # The app is stopping (LocalStream.close cancels this task); a restart closes the connection instead.
+                if self._session_close_reason is None:
+                    self._session_close_reason = "shutdown"
+                raise
             finally:
                 self.connection = None
                 self._reset_listening()
@@ -1787,6 +1842,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     )
                 self._set_user_turn("abandoned")
                 self._resolve_announce(InjectOutcome("gave_up", reason="session_closed"))
+                close_reason = self._session_close_reason or "connection_lost"
+                closed: dict[str, Any] = {"state": "closed", "reason": close_reason}
+                if self._session_close_cause is not None:
+                    closed["cause"] = self._session_close_cause
+                self.events.publish("conv.session", "handler", closed)
                 self._active_response_id = None
                 self._audio_response_id = None
                 for task in (dispatcher_task, playback_watch_task):
@@ -1811,7 +1871,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         pass
 
                 # Stop background tool manager tasks (listener + cleanup) in all paths.
-                await self.tool_manager.shutdown()
+                await self.tool_manager.shutdown("shutdown" if close_reason == "shutdown" else "restart")
 
     # Microphone receive
     async def receive(self, frame: Tuple[int, NDArray[np.int16]]) -> None:
@@ -1891,20 +1951,28 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     0.5, lambda: self._set_listening(local=False)
                 )
 
-    async def shutdown(self) -> None:
-        """Shutdown the handler."""
+    async def shutdown(self, restart_cause: str | None = None) -> None:
+        """Shut down the handler; ``restart_cause`` says why when a new handler replaces it."""
+        reason = "shutdown" if restart_cause is None else "restart"
         self._session_restart_requested = False
+        if self._session_close_reason != reason:  # a second shutdown for the same restart keeps the first cause
+            self._session_close_reason = reason
+            self._session_close_cause = restart_cause
         self._reset_listening()
         self._local_vad = None
         # Unblock the response sender worker so it can exit
         self._response_done_event.set()
 
+        # The bus outlives this handler: stop reacting to it first. Unheard timer announcements go to the next one.
+        if self.dispatcher is not None:
+            self.dispatcher.close(reason)
+        if self._unsubscribe_timers is not None:
+            self._unsubscribe_timers()
+            self._unsubscribe_timers = None
         # Stop background tool manager tasks (listener + cleanup)
-        await self.tool_manager.shutdown()
+        await self.tool_manager.shutdown(reason)
 
         await self._cancel_partial_transcript_task()
-        if self._event_trace is not None:
-            self._event_trace.close()
 
         if self.connection:
             try:

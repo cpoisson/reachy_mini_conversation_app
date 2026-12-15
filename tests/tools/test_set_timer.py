@@ -3,8 +3,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from reachy_mini_conversation_app.events import Event, EventBus
+from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.tools.set_timer import SetTimer
-from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.tools.core_tools import CURRENT_TOOL_CALL, ToolCall, ToolDependencies
 
 
 def _deps() -> ToolDependencies:
@@ -34,5 +36,53 @@ async def test_set_timer_rejects_bad_durations(seconds: object) -> None:
 
 
 def test_set_timer_is_long_running() -> None:
-    """The call is answered at once and the result comes back later."""
+    """Without the app's scheduler the call is answered at once and the result comes back later."""
     assert SetTimer.long_running
+    assert SetTimer().runs_in_background(_deps())
+
+
+@pytest.mark.asyncio
+async def test_set_timer_with_the_scheduler_returns_at_once_and_can_replace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The timer goes to the app's scheduler, tied to the tool call; a second call can replace it by label."""
+    bus = EventBus()
+    seen: list[Event] = []
+    bus.subscribe(seen.append)
+    timers = TimerScheduler(":memory:", bus)
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=timers)
+
+    async def no_sleep(_seconds: float) -> None:
+        raise AssertionError("set_timer must not wait with the scheduler")
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    first_call, second_call = ToolCall("call-1"), ToolCall("call-2")
+    CURRENT_TOOL_CALL.set(first_call)
+    first = await SetTimer()(deps, seconds=120, label="pasta")
+    CURRENT_TOOL_CALL.set(second_call)
+    second = await SetTimer()(deps, seconds=300, label="pasta", replaces="pasta")
+    unmatched = await SetTimer()(deps, seconds=60, replaces="eggs")
+
+    assert not SetTimer().runs_in_background(deps)
+    assert first_call.handed_off and second_call.handed_off  # the scheduler publishes these calls' outcomes
+    assert first["status"] == "scheduled" and first["timer_id"].startswith("timer-")
+    assert second["replaced"] == first["timer_id"]
+    assert "No running timer matched" in unmatched["note"]
+    assert [(e.kind, e.correlation_id) for e in seen[:3]] == [
+        ("task.scheduled", "call-1"),
+        ("task.scheduled", "call-2"),
+        ("task.superseded", "call-1"),
+    ]
+
+
+def test_set_timer_offers_replaces_only_with_the_scheduler() -> None:
+    """Without the app's scheduler the model sees the baseline tool; with it, the replaces argument and its hint."""
+    baseline = SetTimer().spec(_deps())
+    deps = ToolDependencies(
+        reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=TimerScheduler(":memory:", EventBus())
+    )
+    with_scheduler = SetTimer().spec(deps)
+
+    assert "replaces" not in baseline["parameters"]["properties"]
+    assert baseline["description"] == SetTimer.description
+    assert "replaces" in with_scheduler["parameters"]["properties"]
+    assert "make it 5 minutes instead" in with_scheduler["description"]
+    assert "replaces" not in SetTimer.parameters_schema["properties"]

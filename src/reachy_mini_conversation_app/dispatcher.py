@@ -56,6 +56,7 @@ class Announcement:
 
     text: str
     correlation_id: str | None = None  # the tool call's id
+    render: Callable[[], str] | None = None  # rebuilds ``text`` just before it is sent
     task_id: str | None = None
     mode: InjectMode = "speak"
     priority: Priority = "normal"
@@ -105,10 +106,11 @@ class AnnouncementDispatcher:
         self._quiet_since = float("-inf")
         self._playback_until = 0.0
         self._task_ids: OrderedDict[str, str] = OrderedDict()  # task id -> call id, from tool.accepted
-        self._closed_ids: OrderedDict[str, None] = OrderedDict()  # call ids whose task was cancelled or replaced
+        # call id -> "cancelled" or "superseded", for tasks closed before their announcement was heard
+        self._closed_ids: OrderedDict[str, str] = OrderedDict()
         self._wake = asyncio.Event()
 
-        bus.subscribe(
+        self._unsubscribe: Callable[[], None] | None = bus.subscribe(
             self._on_event,
             {
                 "conv.user_speaking",
@@ -131,15 +133,23 @@ class AnnouncementDispatcher:
         text: str,
         *,
         correlation_id: str | None = None,
+        task_id: str | None = None,
         mode: InjectMode = "speak",
         priority: Priority = "normal",
         expires_at: float | None = None,
+        render: Callable[[], str] | None = None,
     ) -> Announcement:
-        """Queue ``text``; it is sent by the next :meth:`pump` that finds the conversation quiet."""
-        task_id = next((task for task, call in self._task_ids.items() if call == correlation_id), None)
+        """Queue ``text``; it is sent by the next :meth:`pump` that finds the conversation quiet.
+
+        ``render``, if given, rebuilds the text at each send (a timer says how late it is then). An item
+        already past ``expires_at`` is dropped at once as ``stale``.
+        """
+        if task_id is None:
+            task_id = next((task for task, call in self._task_ids.items() if call == correlation_id), None)
         item = Announcement(
             text=text,
             correlation_id=correlation_id,
+            render=render,
             task_id=task_id,
             mode=mode,
             priority=priority,
@@ -148,11 +158,30 @@ class AnnouncementDispatcher:
         )
         self._publish("announce.queued", item, text=text)
         if correlation_id is not None and correlation_id in self._closed_ids:
-            self._publish("announce.dropped", item, reason="cancelled")
+            self._publish("announce.dropped", item, reason=self._closed_ids[correlation_id])
+            return item
+        if expires_at is not None and item.enqueued_at >= expires_at:
+            self._publish("announce.dropped", item, reason="stale")
             return item
         self._queue_item(item)
         self._wake.set()
         return item
+
+    def close(self, reason: str) -> None:
+        """Stop following the bus and drop what is queued or in flight with ``reason`` (restart, shutdown).
+
+        An announcement cut off this way may already have been partly heard; whoever queues it again (the
+        timer scheduler) delivers it at least once, possibly twice.
+        """
+        if self._unsubscribe is None:
+            return
+        self._unsubscribe()
+        self._unsubscribe = None
+        items = ([self._in_flight] if self._in_flight is not None else []) + self._queue
+        self._in_flight = None
+        self._queue = []
+        for item in items:
+            self._publish("announce.dropped", item, reason=reason)
 
     async def run(self) -> None:
         """Pump until cancelled, waking on each event and at least every poll interval."""
@@ -187,6 +216,8 @@ class AnnouncementDispatcher:
             self._in_flight = item
             self._phase = _Phase.SENT
             self._in_flight_response_id = None
+        if item.render is not None:
+            item.text = item.render()
         try:
             outcome = await self._inject(item.text, item.mode, item.id)
         except asyncio.CancelledError:
@@ -200,7 +231,7 @@ class AnnouncementDispatcher:
 
     def _settle(self, item: Announcement, outcome: InjectOutcome) -> None:
         if outcome.status == "added":
-            self._publish("announce.sent", item)
+            self._publish("announce.sent", item, text=item.text)
         elif outcome.status == "busy":
             self._put_back(item)
         elif self._in_flight is not item or self._phase is not _Phase.SENT:
@@ -234,7 +265,7 @@ class AnnouncementDispatcher:
         kept: list[Announcement] = []
         for item in self._queue:
             if item.correlation_id is not None and item.correlation_id in self._closed_ids:
-                self._publish("announce.dropped", item, reason="cancelled")
+                self._publish("announce.dropped", item, reason=self._closed_ids[item.correlation_id])
             elif item.expires_at is not None and now >= item.expires_at:
                 self._publish("announce.dropped", item, reason="expired")
             else:
@@ -255,7 +286,7 @@ class AnnouncementDispatcher:
         self._in_flight = item
         self._phase = _Phase.SPEAKING
         self._in_flight_response_id = response_id
-        self._publish("announce.sent", item, response_id=response_id)
+        self._publish("announce.sent", item, response_id=response_id, text=item.text)
 
     def _heard(self) -> None:
         item = self._in_flight
@@ -279,8 +310,8 @@ class AnnouncementDispatcher:
         self._publish("announce.interrupted", item, reason=reason, requeued=True, counted=counts)
         self._queue_item(item, first=True)
 
-    def _close(self, call_id: str) -> None:
-        self._closed_ids[call_id] = None
+    def _close(self, call_id: str, reason: str) -> None:
+        self._closed_ids[call_id] = reason
         while len(self._closed_ids) > _MAX_CLOSED_IDS:
             self._closed_ids.popitem(last=False)
 
@@ -314,7 +345,7 @@ class AnnouncementDispatcher:
             task_id = payload.get("task_id")
             call_id = event.correlation_id or (self._task_ids.get(task_id) if isinstance(task_id, str) else None)
             if call_id is not None:
-                self._close(call_id)
+                self._close(call_id, "superseded" if event.kind == "task.superseded" else "cancelled")
         self._wake.set()
 
     def _on_response(self, payload: dict[str, object], now: float) -> None:

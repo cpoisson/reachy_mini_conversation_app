@@ -169,8 +169,8 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         ...
 
     @abstractmethod
-    async def shutdown(self) -> None:
-        """Shut down the realtime handler."""
+    async def shutdown(self, restart_cause: str | None = None) -> None:
+        """Shut down the realtime handler; ``restart_cause`` says why when a new handler replaces it."""
         ...
 
     @abstractmethod

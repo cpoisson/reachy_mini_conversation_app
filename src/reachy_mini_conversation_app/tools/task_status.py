@@ -4,6 +4,7 @@ import time
 import logging
 from typing import TYPE_CHECKING, Any, Dict
 
+from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer, TimerScheduler
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.tools.tool_constants import ToolState, SystemTool
 
@@ -34,6 +35,24 @@ def _describe(tool: "BackgroundTool") -> Dict[str, Any]:
         info["result"] = tool.result
     if tool.error:
         info["error"] = tool.error
+    return info
+
+
+def _describe_timer(timer: Timer, timers: TimerScheduler) -> Dict[str, Any]:
+    """Summarize one of the app's timers in the shape of a background task."""
+    info: Dict[str, Any] = {
+        "tool_id": timer.id,
+        "name": TIMER_TOOL_NAME,
+        "status": "running" if timer.state == "scheduled" else timer.state,
+        "arguments": {"seconds": timer.seconds, "label": timer.label},
+    }
+    past_due = timers.seconds_past_due(timer)
+    if timer.state == "scheduled":
+        info["remaining_seconds"] = max(0, round(-past_due))
+    elif timer.state in ("fired", "announced", "dropped"):
+        info["rang_seconds_ago"] = max(0, round(past_due))
+    if timer.superseded_by:
+        info["replaced_by"] = timer.superseded_by
     return info
 
 
@@ -68,7 +87,11 @@ class TaskStatus(Tool):
 
         logger.info(f"Tool call: tool_status tool_id={tool_id}")
 
+        timers = deps.timers
         if tool_id:
+            timer = timers.get(tool_id) if timers is not None else None
+            if timers is not None and timer is not None:
+                return _describe_timer(timer, timers)
             tool = tool_manager.get_tool(tool_id)
             if not tool:
                 return {"error": f"Tool {tool_id} not found."}
@@ -81,6 +104,9 @@ class TaskStatus(Tool):
         # Short tools finish within the turn that called them; only long-running results are worth recalling.
         # The manager forgets finished tasks after an hour.
         finished = [_describe(tool) for tool in tasks if tool.status != ToolState.RUNNING and tool.is_long_running]
+        if timers is not None:
+            for timer in timers.recent():
+                (running if timer.state == "scheduled" else finished).append(_describe_timer(timer, timers))
         if not running and not finished:
             return {
                 "status": "idle",

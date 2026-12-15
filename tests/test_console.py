@@ -588,6 +588,7 @@ async def test_startup_loop_rebuilds_handler_on_restart_request(monkeypatch: pyt
             self.started = asyncio.Event()
             self.stopped = asyncio.Event()
             self.shutdown_calls = 0
+            self.restart_causes: list[str | None] = []
 
         async def start_up(self) -> None:
             self.connection = object()
@@ -595,8 +596,9 @@ async def test_startup_loop_rebuilds_handler_on_restart_request(monkeypatch: pyt
             await self.stopped.wait()
             self.connection = None
 
-        async def shutdown(self) -> None:
+        async def shutdown(self, restart_cause: str | None = None) -> None:
             self.shutdown_calls += 1
+            self.restart_causes.append(restart_cause)
             self.stopped.set()
 
         async def receive(self, _frame: Any) -> None:
@@ -626,11 +628,12 @@ async def test_startup_loop_rebuilds_handler_on_restart_request(monkeypatch: pyt
         await _wait_until(lambda: len(handlers) == 2 and handlers[1].started.is_set())
 
         assert initial_handler.shutdown_calls >= 1
+        assert initial_handler.restart_causes[0] == "backend_config_changed"
         assert stream.handler is handlers[1]
         assert stream._backend_connected() is True
     finally:
         stream._stop_event.set()
-        await stream._shutdown_active_handler()
+        await stream.handler.shutdown()
         startup_task.cancel()
         try:
             await startup_task

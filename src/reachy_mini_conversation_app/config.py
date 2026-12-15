@@ -181,6 +181,10 @@ DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS = 600
 # Shorter lets an announcement through sooner when the server never answers a turn, but on a slow model
 # it can go out while the user's reply is still being generated (refused, or spoken before that reply).
 DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S = 10.0
+# A timer that rang while the robot could not speak (backend or app restart) is announced late, saying how late,
+# up to this long after its due time; later it is dropped as stale. Also bounds how long an announcement can wait.
+# 0 means never stale.
+DEFAULT_TIMER_STALE_AFTER_S = 600.0
 
 
 def _env_non_negative(name: str, default: float) -> float:
@@ -402,6 +406,7 @@ class Config:
     ANNOUNCEMENT_DISPATCHER_ENABLED = _env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=False)
     ANNOUNCEMENT_QUIET_GAP_MS = _env_non_negative("ANNOUNCEMENT_QUIET_GAP_MS", DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS)
     ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative("ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S)
+    TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
 
@@ -530,6 +535,7 @@ def refresh_runtime_config_from_env() -> None:
     config.ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative(
         "ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S
     )
+    config.TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     config.EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
 
 

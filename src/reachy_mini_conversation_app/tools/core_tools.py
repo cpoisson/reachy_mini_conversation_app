@@ -10,10 +10,12 @@ import importlib.util
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Callable, ClassVar, Sequence, TypedDict
 from pathlib import Path
+from contextvars import ContextVar
 from dataclasses import field, dataclass
 
 from reachy_mini import ReachyMini
 from reachy_mini_conversation_app.config import config, list_tool_module_names
+from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.mcp_client import McpClientError, McpToolTimeoutError, McpToolInvocationError
 from reachy_mini_conversation_app.tool_spaces import (
     build_remote_client,
@@ -32,6 +34,19 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ToolCall:
+    """The tool call being run, set by the background tool manager for the call's task."""
+
+    id: str
+    # Set by a tool that hands its task to another component (the timer scheduler), which then publishes
+    # the task's terminal event under the call id: the manager publishes no task.done for the call.
+    handed_off: bool = False
+
+
+CURRENT_TOOL_CALL: ContextVar[ToolCall | None] = ContextVar("current_tool_call", default=None)
 
 
 class MissingToolFileError(FileNotFoundError):
@@ -54,6 +69,8 @@ class ToolDependencies:
     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader
     pending_nfc_write: "dict[str, str] | None" = None  # {"code", "personality"} waiting for a blank tag
     recently_written_codes: "set[str]" = field(default_factory=set)  # written but not yet welcomed
+    # App-level timers, kept across backend restarts; set when the announcement dispatcher is on.
+    timers: TimerScheduler | None = None
 
 
 class ToolSpec(TypedDict):
@@ -86,14 +103,18 @@ class Tool(abc.ABC):
     description: str
     parameters_schema: Dict[str, Any]
 
-    def spec(self) -> ToolSpec:
-        """Return the function spec for LLM consumption."""
+    def spec(self, deps: ToolDependencies | None = None) -> ToolSpec:
+        """Return the function spec for LLM consumption; ``deps`` lets a tool adapt it to the running app."""
         return {
             "type": "function",
             "name": self.name,
             "description": self.description,
             "parameters": self.parameters_schema,
         }
+
+    def runs_in_background(self, deps: ToolDependencies) -> bool:
+        """Whether a call is answered at once and its result reported as a later turn."""
+        return self.long_running
 
     @abc.abstractmethod
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
@@ -504,12 +525,12 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
             logger.info("tool registered: %s - %s", tool_name, tool.description)
 
 
-def get_tool_specs(exclusion_list: list[str] | None = None) -> list[ToolSpec]:
-    """Get tool specs, optionally excluding some tools."""
+def get_tool_specs(exclusion_list: list[str] | None = None, deps: ToolDependencies | None = None) -> list[ToolSpec]:
+    """Get tool specs for the app running with ``deps``, optionally excluding some tools."""
     initialize_tools()
     exclusion_list = exclusion_list or []
     with _TOOLS_LOCK:
-        return [tool.spec() for tool in ALL_TOOLS.values() if tool.name not in exclusion_list]
+        return [tool.spec(deps) for tool in ALL_TOOLS.values() if tool.name not in exclusion_list]
 
 
 def get_tools() -> dict[str, Tool]:

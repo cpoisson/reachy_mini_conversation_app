@@ -73,7 +73,7 @@ async def test_local_and_server_vad_keep_listening_until_both_stop(
     handler.client = MagicMock()
     handler.client.realtime.connect.return_value.__aenter__.return_value = connection
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
     monkeypatch.setattr(handler, "_send_startup_greeting_prompt", AsyncMock())
     monkeypatch.setattr(type(handler.tool_manager), "start_up", MagicMock())
     monkeypatch.setattr(type(handler.tool_manager), "shutdown", AsyncMock())
@@ -198,7 +198,7 @@ async def test_server_session_exit_clears_active_listening(monkeypatch: pytest.M
     timeout = handler._local_speech_timeout
     handler.client = _make_fake_realtime_client(events=(_FakeEvent("input_audio_buffer.speech_started"),))
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
     monkeypatch.setattr(handler, "_send_startup_greeting_prompt", AsyncMock())
     monkeypatch.setattr(type(handler.tool_manager), "start_up", MagicMock())
     monkeypatch.setattr(type(handler.tool_manager), "shutdown", AsyncMock())
@@ -375,7 +375,7 @@ def _session_handler(monkeypatch: Any, events: tuple[_FakeEvent, ...]) -> Huggin
     """Build a handler wired to a fake realtime client yielding `events`, ready to run a session."""
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
     monkeypatch.setattr(hf_mod, "get_session_greeting_prompt", lambda: "")
     handler = _plain_handler()
     handler.client = _make_fake_realtime_client(events=events)
@@ -400,7 +400,7 @@ async def test_partial_transcription_appends_incremental_deltas(monkeypatch: Any
     """Partial transcription deltas for one item should accumulate in arrival order."""
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden")
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
 
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
     handler.client = _make_fake_realtime_client(
@@ -424,7 +424,7 @@ async def test_partial_transcription_resets_on_new_item_id(monkeypatch: Any) -> 
     """A new item_id should drop fragments from the previous item."""
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden")
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
 
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
     handler.client = _make_fake_realtime_client(
@@ -468,7 +468,7 @@ async def test_parallel_tool_calls_trigger_single_response(monkeypatch: Any) -> 
     """Parallel tool calls in one turn should yield one response, not one per completed tool."""
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden")
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
 
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
     handler.connection = AsyncMock()
@@ -523,7 +523,7 @@ async def test_run_realtime_session_uses_default_voice_for_lb_allocated_sessions
     """Use the backend default speaker when no profile voice is selected for the hf LB."""
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
     if raw_language is None:
         monkeypatch.delenv("REALTIME_TRANSCRIPTION_LANGUAGE", raising=False)
     else:
@@ -591,7 +591,7 @@ async def test_run_realtime_session_passes_allocated_session_query(monkeypatch: 
     """Hugging Face sessions must forward the allocated session token to the websocket connect call."""
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
 
     captured_connect: dict[str, Any] = {}
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
@@ -1140,7 +1140,9 @@ async def test_run_session_starts_long_running_tool_as_such(monkeypatch: Any) ->
         monkeypatch,
         (_FakeEvent("response.function_call_arguments.done", name="slow", arguments="{}", call_id="c1"),),
     )
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"slow": SimpleNamespace(long_running=True)})
+    monkeypatch.setattr(
+        hf_mod.core_tools, "get_tools", lambda: {"slow": SimpleNamespace(runs_in_background=lambda _deps: True)}
+    )
     start_tool = AsyncMock(return_value=SimpleNamespace(tool_id="slow-1"))
     monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
 
@@ -1274,7 +1276,7 @@ async def test_send_idle_signal_dispatches_idle_tool(monkeypatch: Any) -> None:
     """With an active connection the locally selected idle tool is dispatched."""
     handler = _plain_handler()
     handler.connection = _FakeConnection()
-    monkeypatch.setattr(conv_mod, "get_tool_specs", lambda: [{"name": "dance"}])
+    monkeypatch.setattr(conv_mod, "get_tool_specs", lambda **_kwargs: [{"name": "dance"}])
     start_idle = AsyncMock()
     monkeypatch.setattr(conv_mod, "start_idle_tool_call", start_idle)
 
@@ -1985,7 +1987,7 @@ async def test_a_second_tag_write_restarts_the_transition_watchdog(monkeypatch: 
 async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(monkeypatch: Any) -> None:
     """A reader plugged in after the session opened must reach the model as a new tool."""
     spec = {"type": "function", "name": "create_accessory_personality", "description": "d", "parameters": {}}
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [spec])
+    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [spec])
     handler = _plain_handler()
     assert await handler.refresh_tools() is False
 

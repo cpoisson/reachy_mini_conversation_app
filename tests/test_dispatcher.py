@@ -132,7 +132,7 @@ async def _play_out(
 async def test_timer_in_silence_waits_for_the_quiet_gap_then_is_heard(
     dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
 ) -> None:
-    """UC1a: after the robot's last reply has played, the announcement waits the quiet gap, then is heard."""
+    """After the robot's last reply has played, the announcement waits the quiet gap, then is heard."""
     robot.user_turn(clock, playback_s=1.0)
     clock.advance(1.3)  # playback ended 0.3 s ago
     dispatcher.enqueue("pasta timer done", correlation_id="call-1")
@@ -153,7 +153,7 @@ async def test_timer_in_silence_waits_for_the_quiet_gap_then_is_heard(
 async def test_timer_firing_while_the_user_speaks_waits_for_their_turn_to_be_answered(
     dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock
 ) -> None:
-    """UC1b: nothing goes out while the user speaks, nor while their turn waits for the robot's reply."""
+    """Nothing goes out while the user speaks, nor while their turn waits for the robot's reply."""
     robot.user_speaking(True)
     dispatcher.enqueue("pasta timer done", correlation_id="call-1")
     for _ in range(5):
@@ -195,7 +195,7 @@ async def test_unanswered_turn_stops_blocking_after_the_turn_timeout(
 async def test_timer_firing_while_the_robot_speaks_waits_for_playback_to_end(
     dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock
 ) -> None:
-    """UC1c: an active response, then audio still playing after response.done, both hold the announcement."""
+    """An active response, then audio still playing after response.done, both hold the announcement."""
     response_id = robot.response_created()
     dispatcher.enqueue("pasta timer done", correlation_id="call-1")
     clock.advance(5.0)
@@ -216,7 +216,7 @@ async def test_timer_firing_while_the_robot_speaks_waits_for_playback_to_end(
 async def test_playback_estimate_moving_later_holds_the_announcement(
     dispatcher: AnnouncementDispatcher, robot: FakeHandler, bus: EventBus, clock: FakeClock
 ) -> None:
-    """UC1c: a later conv.playback estimate, as audio keeps arriving, pushes the announcement back."""
+    """A later conv.playback estimate, as audio keeps arriving, pushes the announcement back."""
     dispatcher.enqueue("pasta timer done")
     bus.publish("conv.playback", "handler", {"until": clock.now + 2.0})
     clock.advance(1.0)
@@ -247,7 +247,7 @@ async def test_handler_busy_holds_the_announcement(bus: EventBus, robot: FakeHan
 async def test_barge_in_that_cancels_the_announcement_requeues_it_until_heard(
     dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
 ) -> None:
-    """UC1d: the user cuts the announcement off; it is sent again after their turn and then heard."""
+    """The user cuts the announcement off; it is sent again after their turn and then heard."""
     dispatcher.enqueue("pasta timer done", correlation_id="call-1")
     clock.advance(1.0)
     await dispatcher.pump()
@@ -407,7 +407,7 @@ async def test_repeated_barge_ins_drop_the_announcement_after_max_retries(
 async def test_cancelled_timer_is_never_announced(
     dispatcher: AnnouncementDispatcher, robot: FakeHandler, bus: EventBus, clock: FakeClock, events: list[Event]
 ) -> None:
-    """UC1e: a timer cancelled before it ends is dropped, not spoken."""
+    """A timer cancelled before it ends is dropped, not spoken."""
     bus.publish("task.cancelled", "tool_manager", {"task_id": "t1", "reason": "user"}, correlation_id="call-1")
     dispatcher.enqueue("Task 'set_timer' finished: cancelled", correlation_id="call-1")
     clock.advance(5.0)
@@ -431,7 +431,8 @@ async def test_item_superseded_by_task_id_while_queued_is_dropped(
     clock.advance(1.0)
     await dispatcher.pump()
     assert robot.injected == [("other timer done", "speak")]
-    assert [e.correlation_id for e in events if e.kind == "announce.dropped"] == ["call-1"]
+    dropped = [e for e in events if e.kind == "announce.dropped"]
+    assert [(e.correlation_id, e.payload["reason"]) for e in dropped] == [("call-1", "superseded")]
     queued = next(e for e in events if e.kind == "announce.queued")
     assert (queued.payload["text"], queued.payload["task_id"]) == ("old timer done", "t1")
 
@@ -450,6 +451,56 @@ async def test_expired_item_is_dropped(
     await dispatcher.pump()
     assert robot.injected == []
     assert [e.payload.get("reason") for e in events if e.kind == "announce.dropped"] == ["expired"]
+
+
+@pytest.mark.asyncio
+async def test_item_already_expired_when_queued_is_dropped_as_stale(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """A timer that rang too long ago (past its expires_at on arrival) is dropped at once, with its task id."""
+    dispatcher.enqueue("timer rang 15 min ago", correlation_id="call-1", task_id="timer-1", expires_at=clock.now - 1)
+    clock.advance(5.0)
+    await dispatcher.pump()
+    assert robot.injected == []
+    dropped = [e for e in events if e.kind == "announce.dropped"]
+    assert [(e.payload["reason"], e.payload["task_id"]) for e in dropped] == [("stale", "timer-1")]
+
+
+@pytest.mark.asyncio
+async def test_text_is_rendered_when_sent_not_when_queued(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """A timer held by a long user turn says how late it is when it is finally said."""
+    queued_at = clock.now
+    robot.user_speaking(True)
+    dispatcher.enqueue("rang", render=lambda: f"rang {clock.now - queued_at:.0f} s ago")
+    clock.advance(30.0)
+    robot.user_speaking(False)
+    robot.response_done(robot.response_created())
+    clock.advance(1.0)
+    await dispatcher.pump()
+    assert robot.injected == [("rang 31 s ago", "speak")]
+    sent = next(e for e in events if e.kind == "announce.sent")
+    assert sent.payload["text"] == "rang 31 s ago"
+
+
+@pytest.mark.asyncio
+async def test_close_drops_what_is_queued_or_in_flight(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, bus: EventBus, clock: FakeClock, events: list[Event]
+) -> None:
+    """A handler replaced by a backend restart closes its dispatcher, once: every unheard item is reported dropped."""
+    dispatcher.enqueue("first", correlation_id="call-1")
+    dispatcher.enqueue("second", correlation_id="call-2")
+    clock.advance(1.0)
+    await dispatcher.pump()
+    assert robot.injected == [("first", "speak")]
+
+    dispatcher.close("restart")
+    dispatcher.close("restart")
+
+    dropped = [e for e in events if e.kind == "announce.dropped"]
+    assert [(e.correlation_id, e.payload["reason"]) for e in dropped] == [("call-1", "restart"), ("call-2", "restart")]
+    assert dispatcher.pending == []
 
 
 @pytest.mark.asyncio
