@@ -3,11 +3,14 @@
 Events are typed records published by the handler, the background tool manager and the
 announcement dispatcher. Subscribers run on the bus loop; other threads publish through it.
 When ``EVENT_TRACE_PATH`` is set, every event is appended to that file as one JSON line.
+Events are stamped when published, so an event published from another thread can be delivered,
+and written, after a later-stamped one: sort a trace by ``ts.mono`` before replaying it.
 """
 
 import json
 import time
 import uuid
+import queue
 import asyncio
 import logging
 import threading
@@ -21,6 +24,18 @@ logger = logging.getLogger(__name__)
 
 Priority = Literal["low", "normal", "high", "urgent"]
 PRIORITY_RANK: dict[Priority, int] = {"low": 0, "normal": 1, "high": 2, "urgent": 3}
+_MAX_PAYLOAD_STRING = 2000  # longer strings (base64 images, audio) are cut in event payloads
+
+
+def compact(value: Any) -> Any:
+    """Return ``value`` with long strings cut, so payloads stay small in memory and in traces."""
+    if isinstance(value, str) and len(value) > _MAX_PAYLOAD_STRING:
+        return f"{value[:200]}... ({len(value)} chars)"
+    if isinstance(value, dict):
+        return {key: compact(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [compact(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -119,18 +134,42 @@ class EventBus:
 
 
 class JsonlTrace:
-    """Append each event to a file as one JSON line."""
+    """Append each event to a file as one JSON line, written by a thread off the event loop."""
+
+    MAX_BACKLOG = 10_000
 
     def __init__(self, path: Path) -> None:
-        """Open ``path`` for appending, creating its directory."""
+        """Open ``path`` for appending, creating its directory, and start the writer thread."""
         path.parent.mkdir(parents=True, exist_ok=True)
         self._file = path.open("a", encoding="utf-8")
+        self._backlog: queue.Queue[Event | None] = queue.Queue(maxsize=self.MAX_BACKLOG)
+        self._closed = False
+        self._dropped = 0
+        self._writer = threading.Thread(target=self._write_loop, name="event-trace", daemon=True)
+        self._writer.start()
 
     def __call__(self, event: Event) -> None:
-        """Write one event and flush, so a crash keeps the trace up to that point."""
-        self._file.write(json.dumps(event.to_dict(), default=str) + "\n")
-        self._file.flush()
+        """Hand one event to the writer; drop it if the writer is that far behind."""
+        if self._closed:
+            return
+        try:
+            self._backlog.put_nowait(event)
+        except queue.Full:
+            self._dropped += 1
+            if self._dropped == 1 or self._dropped % 1000 == 0:
+                logger.warning("Event trace writer behind; %d events dropped", self._dropped)
+
+    def _write_loop(self) -> None:
+        while (event := self._backlog.get()) is not None:
+            # Flushed per line, so a crash keeps the trace up to that point.
+            self._file.write(json.dumps(event.to_dict(), default=str) + "\n")
+            self._file.flush()
+        self._file.close()
 
     def close(self) -> None:
-        """Close the trace file."""
-        self._file.close()
+        """Write what is queued, then close the file."""
+        if self._closed:
+            return
+        self._closed = True
+        self._backlog.put(None)
+        self._writer.join(timeout=5.0)

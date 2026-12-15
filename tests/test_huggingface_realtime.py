@@ -2047,17 +2047,49 @@ async def test_cancelled_long_running_tool_is_not_announced_by_the_dispatcher(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "responds"), [("speak", True), ("context", False)])
-async def test_inject_adds_a_marked_item_and_responds_only_to_speak(mode: Any, responds: bool) -> None:
-    """Speak adds the item and a response.create without instructions; context only adds the item."""
+async def test_inject_context_only_adds_a_marked_item() -> None:
+    """Context adds the marked item and asks for no response."""
     handler = _plain_handler()
     handler.connection = _FakeConnection()
 
-    await handler.inject("The pasta timer is done.", mode)
+    outcome = await handler.inject("Meeting in 10 minutes.", "context")
 
     item = handler.connection.conversation.item.create.await_args.kwargs["item"]
-    assert item["content"][0]["text"] == f"{hf_mod.BACKGROUND_EVENT_MARKER} The pasta timer is done."
-    assert (handler._pending_responses.get_nowait() == {}) if responds else handler._pending_responses.empty()
+    assert item["content"][0]["text"] == f"{hf_mod.BACKGROUND_EVENT_MARKER} Meeting in 10 minutes."
+    assert outcome.status == "added" and handler._pending_responses.empty()
+
+
+@pytest.mark.asyncio
+async def test_inject_speak_sends_one_tagged_create_carrying_the_item() -> None:
+    """Speak sends the item inside its response.create, tagged with the announcement id, without instructions."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+
+    async def accept(**kwargs: Any) -> None:
+        handler._resolve_announce(hf_mod.InjectOutcome("created", response_id="resp-7"))
+
+    handler.connection.response = SimpleNamespace(create=AsyncMock(side_effect=accept))
+
+    outcome = await handler.inject("The pasta timer is done.", "speak", "item-1")
+
+    response = handler.connection.response.create.await_args.kwargs["response"]
+    assert response["metadata"] == {hf_mod.ANNOUNCE_METADATA_KEY: "item-1"}
+    assert response["input"][0]["content"][0]["text"].endswith("The pasta timer is done.")
+    assert "instructions" not in response
+    handler.connection.conversation.item.create.assert_not_awaited()
+    assert (outcome.status, outcome.response_id) == ("created", "resp-7")
+
+
+@pytest.mark.asyncio
+async def test_inject_speak_declines_while_a_response_request_is_queued() -> None:
+    """An announcement never races a tool follow-up or say() already waiting in the sender queue."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    await handler._safe_response_create()
+
+    outcome = await handler.inject("The pasta timer is done.", "speak", "item-1")
+
+    assert outcome.status == "busy"
 
 
 @pytest.mark.asyncio
@@ -2108,3 +2140,44 @@ async def test_session_publishes_tool_calls_and_conversation_state(monkeypatch: 
     }
     assert [e.payload["state"] for e in seen if e.kind == "conv.response"] == ["created", "done"]
     assert "conv.playback" in kinds
+
+
+@pytest.mark.asyncio
+async def test_session_publishes_turn_and_failed_response_states(monkeypatch: Any) -> None:
+    """A user turn opens on speech and closes when answered; an incomplete response is reported as failed."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("input_audio_buffer.speech_started"),
+            _FakeEvent("input_audio_buffer.speech_stopped"),
+            _FakeEvent("response.created"),
+            _FakeEvent("response.done", response=SimpleNamespace(id="response-1", metadata=None, status="incomplete")),
+            _FakeEvent("input_audio_buffer.speech_started"),
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="  "),
+        ),
+    )
+    seen: list[Any] = []
+    handler.events.subscribe(seen.append)
+
+    await handler._run_realtime_session()
+
+    assert [e.payload["state"] for e in seen if e.kind == "conv.turn"] == ["open", "answered", "open", "abandoned"]
+    assert [e.payload["state"] for e in seen if e.kind == "conv.response"] == ["created", "failed"]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_playback_is_published() -> None:
+    """Cutting the robot off publishes conv.playback with interrupted set, so an announcement is re-queued."""
+    handler = _plain_handler()
+    seen: list[Any] = []
+    handler.events.subscribe(seen.append, {"conv.playback"})
+
+    await handler.interrupt()
+
+    assert seen[-1].payload["interrupted"] is True
+
+
+def test_flag_off_builds_no_dispatcher(monkeypatch: Any) -> None:
+    """Without the flag the handler keeps #619's announcement path."""
+    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", False)
+    assert _plain_handler().dispatcher is None

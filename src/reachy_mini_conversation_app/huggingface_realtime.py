@@ -19,6 +19,7 @@ from numpy.typing import NDArray
 from huggingface_hub import get_token
 from typing_extensions import Literal, TypedDict
 from openai.types.realtime import (
+    ConversationItemParam,
     AudioTranscriptionParam,
     RealtimeAudioConfigParam,
     RealtimeToolsConfigParam,
@@ -55,7 +56,7 @@ from reachy_mini_conversation_app.gestures import (
     fetch_optimized_model_in_background,
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
-from reachy_mini_conversation_app.dispatcher import InjectMode, AnnouncementDispatcher
+from reachy_mini_conversation_app.dispatcher import InjectMode, InjectOutcome, AnnouncementDispatcher
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
     ACCESSORY_PERSONALITY_TOOL_NAME,
@@ -91,6 +92,15 @@ _LONG_RUNNING_ACCEPTED_NOTE: Final[str] = (
 )
 # From speech-to-speech's start-and-notify guidance, so injected text is not taken as the user's.
 BACKGROUND_EVENT_MARKER: Final[str] = "[background event, not said by the user]"
+# Response metadata key carrying the announcement id; the server echoes metadata on response.created/done.
+ANNOUNCE_METADATA_KEY: Final[str] = "announce_item_id"
+# Errors that never answer a response.create; any other error while an announcement's create waits refuses it.
+_ANNOUNCE_IGNORED_ERRORS: Final[frozenset[str]] = frozenset({"input_audio_buffer_commit_empty"})
+# conv.playback is republished when the estimated end of playback moves by more than this.
+_PLAYBACK_PUBLISH_STEP_S: Final[float] = 0.1
+_PLAYBACK_WATCH_INTERVAL_S: Final[float] = 0.05
+# conv.response state for each response.done status; anything else that ends a response counts as done.
+_RESPONSE_STATES: Final[dict[str | None, str]] = {"cancelled": "cancelled", "failed": "failed", "incomplete": "failed"}
 # A microphone frame that cannot be sent for this long means a dead link.
 AUDIO_SEND_TIMEOUT_S: Final[float] = 5.0
 # The gesture model loads this long after the first reply has finished playing, checked at this interval.
@@ -240,10 +250,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self.dispatcher = AnnouncementDispatcher(
                 self.events,
                 self.inject,
-                playback_estimate=self._playback_end_estimate,
+                can_create=self._can_create_response,
                 quiet_gap_s=config.ANNOUNCEMENT_QUIET_GAP_MS / 1000,
             )
         self._last_user_item_id: str | None = None
+        self._user_turn_open = False
+        self._published_playback_until = 0.0
+        # Held by whoever is between sending a response.create and seeing its outcome.
+        self._response_create_lock = asyncio.Lock()
+        self._announce_outcome: asyncio.Future[InjectOutcome] | None = None
 
         # Response-in-progress guard: the Realtime API only allows one active
         # response per conversation at a time.  A dedicated worker task
@@ -464,7 +479,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._reply_audio_ends_at = 0.0
         if self._playback_interrupted:
             return
-        self.events.publish("conv.playback", "handler", {"until": time.monotonic()})
+        self._publish_playback(time.monotonic(), interrupted=True)
         self._playback_interrupted = True
         self.playback_gain = 0.0
         self._report_vad()
@@ -984,27 +999,92 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
         await self._pending_responses.put(kwargs)
 
-    async def inject(self, text: str, mode: InjectMode = "speak", marker: str = BACKGROUND_EVENT_MARKER) -> None:
-        """Add ``text`` as a marked user item; ``speak`` also asks for a response, ``context`` only informs.
+    async def inject(
+        self,
+        text: str,
+        mode: InjectMode = "speak",
+        item_id: str | None = None,
+        marker: str = BACKGROUND_EVENT_MARKER,
+    ) -> InjectOutcome:
+        """Add ``text`` as a marked user item; ``speak`` also starts a response, ``context`` only informs.
 
-        No per-response instructions: they would replace the session's persona. Raises if no session is open.
+        ``speak`` sends one ``response.create`` carrying the item as in-band input, so the item enters
+        history only if the server accepts the create, and tags the response with ``item_id``. No
+        per-response instructions: they would replace the session's persona. Raises if no session is open.
         """
-        if not self.connection:
+        connection = self.connection
+        if not connection:
             raise RuntimeError("inject: no active session")
-        await self.connection.conversation.item.create(
-            item={
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": f"{marker} {text}" if marker else text}],
-            },
-        )
-        if mode == "speak":
+        item: ConversationItemParam = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": f"{marker} {text}" if marker else text}],
+        }
+        if mode == "context":
+            await connection.conversation.item.create(item=item)
+            return InjectOutcome("added")
+        async with self._response_create_lock:
+            if not self._response_sender_idle():
+                return InjectOutcome("busy")
+            outcome: asyncio.Future[InjectOutcome] = asyncio.get_running_loop().create_future()
+            self._announce_outcome = outcome
+            self._explicit_response_pending = True
             self._mark_activity("background_event")
-            await self._safe_response_create()
+            try:
+                await connection.response.create(
+                    response={"input": [item], "metadata": {ANNOUNCE_METADATA_KEY: item_id or uuid.uuid4().hex}}
+                )
+                return await asyncio.wait_for(outcome, _RESPONSE_DONE_TIMEOUT)
+            except asyncio.TimeoutError:
+                return InjectOutcome("gave_up", reason="no_response_created")
+            finally:
+                self._announce_outcome = None
+
+    def _resolve_announce(self, outcome: InjectOutcome) -> None:
+        if self._announce_outcome is not None and not self._announce_outcome.done():
+            self._announce_outcome.set_result(outcome)
+
+    def _response_sender_idle(self) -> bool:
+        """No response is active and no response.create of the app's is queued or waiting for its outcome."""
+        return (
+            self.connection is not None
+            and not self._nfc_transition
+            and self._response_done_event.is_set()
+            and self._pending_responses.empty()
+        )
+
+    def _can_create_response(self) -> bool:
+        return self._response_sender_idle() and not self._response_create_lock.locked()
 
     def _playback_end_estimate(self) -> float:
         """Monotonic time the assistant audio received so far should finish playing."""
         return max(self._reply_audio_ends_at, self.playback_until)
+
+    def _publish_playback(self, until: float, *, interrupted: bool = False) -> None:
+        self._published_playback_until = until
+        payload: dict[str, Any] = {"until": until}
+        if interrupted:
+            payload["interrupted"] = True
+        self.events.publish("conv.playback", "handler", payload)
+
+    async def _playback_watch_loop(self) -> None:
+        """Republish the playback estimate when it moves, so a trace holds what the dispatcher decided on."""
+        while True:
+            until = self._playback_end_estimate()
+            if abs(until - self._published_playback_until) > _PLAYBACK_PUBLISH_STEP_S:
+                self._publish_playback(until)
+            await asyncio.sleep(_PLAYBACK_WATCH_INTERVAL_S)
+
+    def _set_user_turn(self, state: str, response_id: str | None = None) -> None:
+        """Publish conv.turn: open from speech start until a response answers it or it turns out empty."""
+        is_open = state == "open"
+        if is_open == self._user_turn_open:
+            return
+        self._user_turn_open = is_open
+        payload: dict[str, Any] = {"state": state}
+        if response_id is not None:
+            payload["response_id"] = response_id
+        self.events.publish("conv.turn", "handler", payload)
 
     async def interrupt(self) -> None:
         """Stop playback and cancel the response still being generated."""
@@ -1088,61 +1168,63 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 except asyncio.QueueEmpty:
                     break
 
-            sent = False
-            max_retries = 5
-            attempts = 0
-            while not sent and self.connection and attempts < max_retries:
-                try:
-                    await asyncio.wait_for(
-                        self._response_done_event.wait(),
-                        timeout=_RESPONSE_DONE_TIMEOUT,
-                    )
-                except asyncio.TimeoutError:
-                    logger.debug("Timed out waiting for previous response to finish; forcing ahead")
-                    self._response_done_event.set()
+            # An announcement's create (inject) and this one never wait for their outcomes at the same time.
+            async with self._response_create_lock:
+                sent = False
+                max_retries = 5
+                attempts = 0
+                while not sent and self.connection and attempts < max_retries:
+                    try:
+                        await asyncio.wait_for(
+                            self._response_done_event.wait(),
+                            timeout=_RESPONSE_DONE_TIMEOUT,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.debug("Timed out waiting for previous response to finish; forcing ahead")
+                        self._response_done_event.set()
 
-                if not self.connection:
-                    break
-
-                self._last_response_rejected = False
-                self._explicit_response_pending = True
-                self._response_started_or_rejected_event.clear()
-                try:
-                    await self.connection.response.create(**kwargs)
-                except Exception as e:
-                    logger.debug("_response_sender_loop: send failed: %s", e)
-                    self._response_done_event.set()
-                    break
-
-                try:
-                    await asyncio.wait_for(
-                        self._response_started_or_rejected_event.wait(),
-                        timeout=_RESPONSE_DONE_TIMEOUT,
-                    )
-                except asyncio.TimeoutError:
-                    logger.debug("Timed out waiting for response.created or response rejection")
-
-                # Check if the receiver loop observed an asynchronous rejection.
-                if self._last_response_rejected:
-                    attempts += 1
-                    if attempts >= max_retries:
-                        logger.debug("response.create rejected %d times; giving up", attempts)
+                    if not self.connection:
                         break
-                    logger.debug("response.create was rejected; retrying (%d/%d)", attempts, max_retries)
-                    await asyncio.sleep(_RESPONSE_REJECTION_RETRY_DELAY)
-                    continue
 
-                try:
-                    await asyncio.wait_for(
-                        self._response_done_event.wait(),
-                        timeout=_RESPONSE_DONE_TIMEOUT,
-                    )
-                except asyncio.TimeoutError:
-                    logger.debug("Timed out waiting for response.done; assuming response completed")
-                    self._response_done_event.set()
-                    break
+                    self._last_response_rejected = False
+                    self._explicit_response_pending = True
+                    self._response_started_or_rejected_event.clear()
+                    try:
+                        await self.connection.response.create(**kwargs)
+                    except Exception as e:
+                        logger.debug("_response_sender_loop: send failed: %s", e)
+                        self._response_done_event.set()
+                        break
 
-                sent = True
+                    try:
+                        await asyncio.wait_for(
+                            self._response_started_or_rejected_event.wait(),
+                            timeout=_RESPONSE_DONE_TIMEOUT,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.debug("Timed out waiting for response.created or response rejection")
+
+                    # Check if the receiver loop observed an asynchronous rejection.
+                    if self._last_response_rejected:
+                        attempts += 1
+                        if attempts >= max_retries:
+                            logger.debug("response.create rejected %d times; giving up", attempts)
+                            break
+                        logger.debug("response.create was rejected; retrying (%d/%d)", attempts, max_retries)
+                        await asyncio.sleep(_RESPONSE_REJECTION_RETRY_DELAY)
+                        continue
+
+                    try:
+                        await asyncio.wait_for(
+                            self._response_done_event.wait(),
+                            timeout=_RESPONSE_DONE_TIMEOUT,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.debug("Timed out waiting for response.done; assuming response completed")
+                        self._response_done_event.set()
+                        break
+
+                    sent = True
 
     async def _handle_tool_result(self, completed_tool: ToolNotification) -> None:
         """Process the result of a tool call."""
@@ -1375,6 +1457,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
             response_sender_task: asyncio.Task[None] | None = None
             dispatcher_task: asyncio.Task[None] | None = None
+            playback_watch_task: asyncio.Task[None] | None = None
             try:
                 self.events.bind_loop(asyncio.get_running_loop())
                 # Start the background tool manager
@@ -1384,6 +1467,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 response_sender_task = asyncio.create_task(self._response_sender_loop(), name="response-sender")
                 if self.dispatcher is not None:
                     dispatcher_task = asyncio.create_task(self.dispatcher.run(), name="announcement-dispatcher")
+                if self.dispatcher is not None or self._event_trace is not None:
+                    playback_watch_task = asyncio.create_task(self._playback_watch_loop(), name="playback-watch")
                 await self._send_startup_greeting_prompt()
 
                 async for event in self.connection:
@@ -1395,6 +1480,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._turn_first_audio_at = None
                         await self._interrupt_playback()
                         self._set_listening(server=True)
+                        self._set_user_turn("open")
                         logger.debug("User speech started")
 
                     if event.type == "input_audio_buffer.speech_stopped":
@@ -1406,7 +1492,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         if event.response_id in self._discarded_response_ids:
                             continue
                         self.deps.movement_manager.set_speaking(False)
-                        self.events.publish("conv.playback", "handler", {"until": self._playback_end_estimate()})
                         logger.debug("response completed")
 
                     if event.type == "response.output_text.delta":
@@ -1423,9 +1508,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._response_done_event.clear()
                         self._response_started_or_rejected_event.set()
                         self._last_speech_start_time = None  # reset for new response
+                        announce_item_id = (getattr(event.response, "metadata", None) or {}).get(ANNOUNCE_METADATA_KEY)
                         self.events.publish(
-                            "conv.response", "handler", {"state": "created", "response_id": event.response.id}
+                            "conv.response",
+                            "handler",
+                            {
+                                "state": "created",
+                                "response_id": event.response.id,
+                                "announce_item_id": announce_item_id,
+                            },
                         )
+                        self._set_user_turn("answered", event.response.id)
+                        if announce_item_id is not None:
+                            self._resolve_announce(InjectOutcome("created", response_id=event.response.id))
                         if self._nfc_transition and not self._explicit_response_pending:
                             logger.info("NFC transition: cancelling VAD auto-response")
                             try:
@@ -1450,15 +1545,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._start_loading_gestures()
                         self._response_done_event.set()
                         self._response_started_or_rejected_event.set()
-                        self.events.publish("conv.playback", "handler", {"until": self._playback_end_estimate()})
+                        self._publish_playback(self._playback_end_estimate())
+                        status = getattr(event.response, "status", None)
                         self.events.publish(
                             "conv.response",
                             "handler",
                             {
-                                "state": "cancelled"
-                                if getattr(event.response, "status", None) == "cancelled"
-                                else "done",
+                                "state": _RESPONSE_STATES.get(status, "done"),
+                                "status": status,
                                 "response_id": event.response.id,
+                                "announce_item_id": (getattr(event.response, "metadata", None) or {}).get(
+                                    ANNOUNCE_METADATA_KEY
+                                ),
                             },
                         )
                         if self._nfc_transition and not self._nfc_speech_done_event.is_set():
@@ -1500,6 +1598,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         await self._cancel_partial_transcript_task()
 
                         if not transcript:
+                            self._set_user_turn("abandoned")
                             logger.debug("Ignoring empty user transcript")
                             continue
 
@@ -1652,8 +1751,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             self._response_started_or_rejected_event.set()
                             logger.error("Realtime error [%s]: %s (raw=%s)", code, msg, err)
 
+                        if code not in _ANNOUNCE_IGNORED_ERRORS:
+                            self._resolve_announce(InjectOutcome("rejected", reason=str(code or msg)))
+
                         if code == "input_audio_buffer_commit_empty":
                             self._set_listening(server=False)
+                            self._set_user_turn("abandoned")
 
                         # Only show user-facing errors, not internal state errors.
                         if code not in (
@@ -1670,14 +1773,23 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     self.events.publish(
                         "conv.response", "handler", {"state": "cancelled", "response_id": self._active_response_id}
                     )
+                self._set_user_turn("abandoned")
+                self._resolve_announce(InjectOutcome("gave_up", reason="session_closed"))
                 self._active_response_id = None
                 self._audio_response_id = None
-                if dispatcher_task is not None:
-                    dispatcher_task.cancel()
-                    try:
-                        await dispatcher_task
-                    except asyncio.CancelledError:
-                        pass
+                for task in (dispatcher_task, playback_watch_task):
+                    if task is not None:
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+                if self.dispatcher is not None:
+                    # A create queued for the closed session would otherwise fire in the next one, and its
+                    # response, never finished, would hold the next session's first create for 30 s.
+                    while not self._pending_responses.empty():
+                        self._pending_responses.get_nowait()
+                    self._response_done_event.set()
                 # Stop the response sender worker.
                 if response_sender_task is not None:
                     response_sender_task.cancel()
