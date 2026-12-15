@@ -4,7 +4,8 @@ Build of `{{REF}}` at commit `{{SHA}}` from {{FORK_URL}}.
 
 The commands assume a Reachy Mini Wireless reachable as `reachy-mini.local`, with user `pollen`. The app
 keeps its settings, memory and trace in `/home/pollen/.config/reachy_mini/reasoner_experiment/`, called
-the settings directory below. The conversation app's own settings are not read.
+the settings directory below; the app creates it on its first start. The conversation app's own settings
+are not read.
 
 ## Start and stop
 
@@ -32,7 +33,7 @@ the app:
 
 ```bash
 # Off (baseline)
-ssh pollen@reachy-mini.local 'f=~/.config/reachy_mini/reasoner_experiment/.env; touch $f; sed -i "/^ANNOUNCEMENT_DISPATCHER_ENABLED=/d" $f; echo ANNOUNCEMENT_DISPATCHER_ENABLED=0 >> $f'
+ssh pollen@reachy-mini.local 'mkdir -p ~/.config/reachy_mini/reasoner_experiment; f=~/.config/reachy_mini/reasoner_experiment/.env; touch $f; sed -i "/^ANNOUNCEMENT_DISPATCHER_ENABLED=/d" $f; echo ANNOUNCEMENT_DISPATCHER_ENABLED=0 >> $f'
 # On again
 ssh pollen@reachy-mini.local 'sed -i "/^ANNOUNCEMENT_DISPATCHER_ENABLED=/d" ~/.config/reachy_mini/reasoner_experiment/.env'
 
