@@ -1,6 +1,7 @@
 """Entrypoint for the Reachy Mini conversation app."""
 
 from __future__ import annotations
+import os
 import sys
 import time
 import asyncio
@@ -212,7 +213,9 @@ def run(
     delegation: DelegationClient | None = None
     tasks_config: TasksConfig | None = None
     decisions_path: Path | None = None
-    if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
+    if os.getenv("ANNOUNCEMENT_DISPATCHER_ENABLED") is not None and os.getenv("ANNOUNCER_ENABLED") is None:
+        logger.warning("ANNOUNCEMENT_DISPATCHER_ENABLED is deprecated: rename it ANNOUNCER_ENABLED")
+    if config.ANNOUNCER_ENABLED:
         timers_path = Path(instance_path) / "timers.sqlite3" if instance_path is not None else ":memory:"
         try:
             timers = TimerScheduler(timers_path, events)

@@ -130,7 +130,7 @@ def _client(server: ScriptedServer) -> Any:
 
 def _configure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Dispatcher on with a 50 ms quiet gap, in a conversation too; no instructions, tools specs, greeting or gestures."""
-    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", True)
+    monkeypatch.setattr(config, "ANNOUNCER_ENABLED", True)
     monkeypatch.setattr(config, "ANNOUNCEMENT_QUIET_GAP_MS", 50)
     monkeypatch.setattr(config, "ANNOUNCEMENT_CONVERSATION_GAP_MS", 50)
     monkeypatch.setattr(config, "GESTURES_ENABLED", False)

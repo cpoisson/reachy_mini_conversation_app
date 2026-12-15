@@ -2001,7 +2001,7 @@ async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(mo
 
 
 def _announcer_handler(monkeypatch: Any) -> HuggingFaceRealtimeHandler:
-    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", True)
+    monkeypatch.setattr(config, "ANNOUNCER_ENABLED", True)
     handler = _plain_handler()
     handler.connection = _FakeConnection()
     return handler
@@ -2181,5 +2181,5 @@ async def test_interrupted_playback_is_published() -> None:
 
 def test_flag_off_builds_no_announcer(monkeypatch: Any) -> None:
     """Without the flag the handler keeps #619's announcement path."""
-    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", False)
+    monkeypatch.setattr(config, "ANNOUNCER_ENABLED", False)
     assert _plain_handler().announcer is None

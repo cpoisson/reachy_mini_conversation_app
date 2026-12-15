@@ -22,43 +22,43 @@ EXPECTED: dict[str, dict[PolicyName, Counts]] = {
     "uc1a_silence": {
         "immediate": (1, 1, 0, 0, 0, 0, 0),
         "baseline": (1, 0, 0, 0, 0, 1, 0),  # no response ever ends
-        "dispatcher": (1, 1, 0, 0, 0, 0, 0),
-        "dispatcher-no-revalidation": (1, 1, 0, 0, 0, 0, 0),
+        "announcer": (1, 1, 0, 0, 0, 0, 0),
+        "announcer-no-revalidation": (1, 1, 0, 0, 0, 0, 0),
     },
     # It finishes while the user is speaking.
     "uc1b_user_speaking": {
         "immediate": (1, 1, 1, 0, 0, 0, 0),
         "baseline": (1, 1, 0, 1, 0, 0, 0),  # the answer's audio is still playing
-        "dispatcher": (1, 1, 0, 0, 0, 0, 0),
-        "dispatcher-no-revalidation": (1, 1, 0, 0, 0, 0, 0),
+        "announcer": (1, 1, 0, 0, 0, 0, 0),
+        "announcer-no-revalidation": (1, 1, 0, 0, 0, 0, 0),
     },
     # Two finish while the robot talks: one during a response, one during its playback.
     "uc1c_robot_speaking": {
         "immediate": (2, 2, 0, 2, 0, 0, 0),
         "baseline": (2, 2, 0, 2, 0, 0, 0),
-        "dispatcher": (2, 2, 0, 0, 0, 0, 0),
-        "dispatcher-no-revalidation": (2, 2, 0, 0, 0, 0, 0),
+        "announcer": (2, 2, 0, 0, 0, 0, 0),
+        "announcer-no-revalidation": (2, 2, 0, 0, 0, 0, 0),
     },
     # The user speaks over the announcement.
     "uc1d_barge_in": {
         "immediate": (1, 1, 0, 0, 0, 0, 1),
         "baseline": (1, 1, 0, 1, 0, 0, 0),
-        "dispatcher": (1, 2, 0, 0, 0, 0, 1),  # sent again once the user was answered
-        "dispatcher-no-revalidation": (1, 2, 0, 0, 0, 0, 1),
+        "announcer": (1, 2, 0, 0, 0, 0, 1),  # sent again once the user was answered
+        "announcer-no-revalidation": (1, 2, 0, 0, 0, 0, 1),
     },
     # The task is cancelled while the user speaks.
     "uc1e_cancelled": {
         "immediate": (1, 1, 1, 0, 0, 0, 0),
         "baseline": (1, 1, 0, 1, 1, 0, 0),
-        "dispatcher": (1, 0, 0, 0, 0, 0, 0),
-        "dispatcher-no-revalidation": (1, 1, 0, 0, 1, 0, 0),
+        "announcer": (1, 0, 0, 0, 0, 0, 0),
+        "announcer-no-revalidation": (1, 1, 0, 0, 1, 0, 0),
     },
     # The announcement expires while the user speaks.
     "uc1f_expired": {
         "immediate": (1, 1, 1, 0, 0, 0, 0),
         "baseline": (1, 1, 0, 1, 1, 0, 0),
-        "dispatcher": (1, 0, 0, 0, 0, 0, 0),
-        "dispatcher-no-revalidation": (1, 1, 0, 0, 1, 0, 0),
+        "announcer": (1, 0, 0, 0, 0, 0, 0),
+        "announcer-no-revalidation": (1, 1, 0, 0, 1, 0, 0),
     },
 }
 
@@ -86,7 +86,7 @@ def test_latency_runs_from_the_first_eligible_gap() -> None:
     """The baseline waits for a response to end; the dispatcher sends within a tick of the gap."""
     by_policy = {r.policy: r for r in replay_trace(load_trace(FIXTURES / "uc1d_barge_in.jsonl"))}
     assert by_policy["baseline"].latency_max_s == pytest.approx(5.0, abs=0.1)
-    assert by_policy["dispatcher"].latency_max_s == pytest.approx(0.0, abs=0.1)
+    assert by_policy["announcer"].latency_max_s == pytest.approx(0.0, abs=0.1)
     assert replay_trace(load_trace(FIXTURES / "uc1a_silence.jsonl"), ("baseline",))[0].latency_mean_s is None
 
 

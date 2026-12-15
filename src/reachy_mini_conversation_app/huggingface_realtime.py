@@ -306,7 +306,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self.announcer: Announcer | None = None
         self._unsubscribe_timers: Callable[[], None] | None = None
         self._unsubscribe_delegation: Callable[[], None] | None = None
-        if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
+        if config.ANNOUNCER_ENABLED:
             self.announcer = Announcer(
                 self.events,
                 self.inject,

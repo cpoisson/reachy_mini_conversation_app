@@ -4,6 +4,7 @@ from collections.abc import Callable
 
 import pytest
 
+import reachy_mini_conversation_app.config as config_mod
 from reachy_mini_conversation_app.events import Event, EventBus
 from reachy_mini_conversation_app.announcer import Announcer, InjectMode, InjectStatus, InjectOutcome
 
@@ -744,3 +745,19 @@ async def test_only_an_announcement_cut_off_unheard_can_be_heard_in_the_conversa
     assert [(e.payload["via"], e.payload["by"], e.correlation_id) for e in heard] == [
         ("user_turn", "task_status", "call-1")
     ]
+
+
+def test_former_flag_name_still_turns_the_announcer_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ANNOUNCEMENT_DISPATCHER_ENABLED is read when ANNOUNCER_ENABLED is unset; ANNOUNCER_ENABLED wins when both are."""
+    monkeypatch.delenv("ANNOUNCER_ENABLED", raising=False)
+    monkeypatch.setenv("ANNOUNCEMENT_DISPATCHER_ENABLED", "true")
+    try:
+        config_mod.refresh_runtime_config_from_env()
+        assert config_mod.config.ANNOUNCER_ENABLED is True
+        monkeypatch.setenv("ANNOUNCER_ENABLED", "false")
+        config_mod.refresh_runtime_config_from_env()
+        assert config_mod.config.ANNOUNCER_ENABLED is False
+    finally:
+        monkeypatch.delenv("ANNOUNCER_ENABLED")
+        monkeypatch.delenv("ANNOUNCEMENT_DISPATCHER_ENABLED")
+        config_mod.refresh_runtime_config_from_env()

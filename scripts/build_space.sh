@@ -81,24 +81,24 @@ assert importlib.util.find_spec("reachy_talk_data") is None, "conversation app d
 
 from reachy_mini_reasoner_experiment import config as config_mod
 
-assert config_mod.config.ANNOUNCEMENT_DISPATCHER_ENABLED is True, "dispatcher must default to on"
+assert config_mod.config.ANNOUNCER_ENABLED is True, "the announcer must default to on"
 profiles = files("reachy_mini_reasoner_experiment_data").joinpath("profiles")
 assert profiles.joinpath("default", "profile.md").is_file(), "default profile missing from the wheel"
 static = files("reachy_mini_reasoner_experiment").joinpath("static", "index.html")
 assert static.is_file(), "web UI missing from the wheel"
 src = Path(config_mod.__file__).read_text()
 assert '/ "reasoner_experiment"' in src, "settings directory not renamed"
-print(f"OK: {ep.name} -> {app_class.__name__}; dispatcher on by default; profiles and web UI packaged")
+print(f"OK: {ep.name} -> {app_class.__name__}; announcer on by default; profiles and web UI packaged")
 PY
 
 echo "== reachy-mini-app-assistant check"
 "$work/venv/bin/reachy-mini-app-assistant" check "$build"
 
 if [[ "$run_tests" == 1 ]]; then
-  # The suite tests the upstream defaults, so it runs with the dispatcher off; the smoke test above
-  # covers the build's dispatcher-on default.
-  echo "== Test suite on the build (ANNOUNCEMENT_DISPATCHER_ENABLED=0)"
-  (cd "$build" && ANNOUNCEMENT_DISPATCHER_ENABLED=0 "$py" -m pytest -q -p no:cacheprovider tests)
+  # The suite tests the upstream defaults, so it runs with the announcer off; the smoke test above
+  # covers the build's announcer-on default.
+  echo "== Test suite on the build (ANNOUNCER_ENABLED=0)"
+  (cd "$build" && ANNOUNCER_ENABLED=0 "$py" -m pytest -q -p no:cacheprovider tests)
 fi
 
 if [[ "$upload" == 1 ]]; then

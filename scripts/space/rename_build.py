@@ -97,17 +97,11 @@ def set_names_and_settings_dir(build: Path) -> None:
 
 
 def set_experiment_defaults(build: Path) -> None:
-    """Dispatcher on unless ANNOUNCEMENT_DISPATCHER_ENABLED says otherwise; trace in the settings directory."""
+    """Announcer on unless ANNOUNCER_ENABLED (or its former name) says otherwise; trace in the settings directory."""
     pkg = build / "src" / NEW_PKG
-    replace_once(
-        pkg / "config.py",
-        '_env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=False)',
-        '_env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=True)',
-        count=2,
-    )
-    replace_once(
-        build / ".env.example", "# ANNOUNCEMENT_DISPATCHER_ENABLED=false", "# ANNOUNCEMENT_DISPATCHER_ENABLED=true"
-    )
+    for name in ("ANNOUNCER_ENABLED", "ANNOUNCEMENT_DISPATCHER_ENABLED"):
+        replace_once(pkg / "config.py", f'_env_flag("{name}", default=False)', f'_env_flag("{name}", default=True)')
+    replace_once(build / ".env.example", "# ANNOUNCER_ENABLED=false", "# ANNOUNCER_ENABLED=true")
     anchor = "    # After the .env: what the user changed through the UI wins over it.\n    load_settings_into_runtime(instance_path)\n"
     replace_once(
         pkg / "main.py",
@@ -119,8 +113,8 @@ def set_experiment_defaults(build: Path) -> None:
         + '        config.EVENT_TRACE_PATH = str(Path(instance_path) / "events.jsonl")\n'
         + '    logger.info("Instance directory: %s", instance_path)\n'
         + "    logger.info(\n"
-        + '        "Announcement dispatcher: %s; event trace: %s",\n'
-        + '        "on" if config.ANNOUNCEMENT_DISPATCHER_ENABLED else "off",\n'
+        + '        "Announcer: %s; event trace: %s",\n'
+        + '        "on" if config.ANNOUNCER_ENABLED else "off",\n'
         + "        config.EVENT_TRACE_PATH,\n"
         + "    )\n",
     )

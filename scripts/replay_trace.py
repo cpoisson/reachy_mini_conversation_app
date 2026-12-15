@@ -10,6 +10,7 @@ from reachy_mini_conversation_app.replay import (
     POLICY_NAMES,
     DEFAULT_TICK_S,
     DEFAULT_DRAIN_S,
+    POLICIES_BY_NAME,
     DEFAULT_ANNOUNCE_S,
     DEFAULT_QUIET_GAP_S,
     PolicyName,
@@ -26,7 +27,7 @@ def main() -> None:
     parser.add_argument(
         "--policy",
         action="append",
-        choices=POLICY_NAMES,
+        choices=POLICIES_BY_NAME,
         help="policy to run; repeat for several (default: all)",
     )
     parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
@@ -40,7 +41,9 @@ def main() -> None:
     parser.add_argument("--drain", type=float, default=DEFAULT_DRAIN_S, help="seconds simulated after the last event")
     args = parser.parse_args()
 
-    policies: tuple[PolicyName, ...] = tuple(args.policy) if args.policy else POLICY_NAMES
+    policies: tuple[PolicyName, ...] = (
+        tuple(POLICIES_BY_NAME[name] for name in args.policy) if args.policy else POLICY_NAMES
+    )
     results = replay_trace(
         load_trace(args.trace),
         policies,

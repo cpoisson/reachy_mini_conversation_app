@@ -57,7 +57,7 @@ def test_delegate_is_offered_only_with_loaded_backends_and_the_announcer(
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
     monkeypatch.setattr(config_mod.config, "TASK_API_URL", "http://backend.local")
     monkeypatch.setattr(config_mod.config, "TASK_BACKENDS_LOADED", loaded)
-    monkeypatch.setattr(config_mod.config, "ANNOUNCEMENT_DISPATCHER_ENABLED", dispatcher)
+    monkeypatch.setattr(config_mod.config, "ANNOUNCER_ENABLED", dispatcher)
 
     names = _read_profile_tool_names(tmp_path)
     assert ("delegate" in names) is offered and ("answer_task" in names) is offered

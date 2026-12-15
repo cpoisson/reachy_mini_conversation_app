@@ -23,8 +23,14 @@ from reachy_mini_conversation_app.events import PRIORITY_RANK, Event, EventBus, 
 from reachy_mini_conversation_app.announcer import Announcer, InjectMode, InjectOutcome
 
 
-PolicyName = Literal["immediate", "baseline", "dispatcher", "dispatcher-no-revalidation"]
-POLICY_NAMES: tuple[PolicyName, ...] = ("immediate", "baseline", "dispatcher", "dispatcher-no-revalidation")
+PolicyName = Literal["immediate", "baseline", "announcer", "announcer-no-revalidation"]
+POLICY_NAMES: tuple[PolicyName, ...] = ("immediate", "baseline", "announcer", "announcer-no-revalidation")
+# The names a policy is asked for by, former names included.
+POLICIES_BY_NAME: dict[str, PolicyName] = {
+    **{name: name for name in POLICY_NAMES},
+    "dispatcher": "announcer",
+    "dispatcher-no-revalidation": "announcer-no-revalidation",
+}
 DEFAULT_QUIET_GAP_S = 0.6
 DEFAULT_ANNOUNCE_S = 3.0  # how long a simulated announcement keeps the robot busy
 DEFAULT_TICK_S = 0.05
@@ -301,7 +307,7 @@ class Replay:
             return ImmediatePolicy(self)
         if name == "baseline":
             return BaselinePolicy(self)
-        return AnnouncerPolicy(self, revalidate=name == "dispatcher")
+        return AnnouncerPolicy(self, revalidate=name == "announcer")
 
     @staticmethod
     def _closures(events: list[Event]) -> dict[str, float]:
