@@ -1,5 +1,6 @@
 """The announcement dispatcher wired to the real handler and response sender, against a scripted server."""
 
+import base64
 import asyncio
 from types import SimpleNamespace
 from typing import Any
@@ -7,6 +8,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 from collections.abc import Callable, AsyncIterator
 
+import numpy as np
 import pytest
 
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
@@ -287,4 +289,80 @@ async def test_reconnect_with_the_announcement_in_flight_resends_it_in_the_new_s
         "announce.heard",
     ]
     second.close()
+    await session
+
+
+def _push_audio(server: ScriptedServer, seconds: float) -> None:
+    assert server.active is not None
+    pcm = np.zeros(int(HuggingFaceRealtimeHandler.SAMPLE_RATE * seconds), dtype=np.int16)
+    server.push(
+        "response.output_audio.delta", response_id=server.active.id, delta=base64.b64encode(pcm.tobytes()).decode()
+    )
+
+
+@pytest.mark.asyncio
+async def test_user_speaking_before_the_accepted_response_starts_then_cancelling_it_requeues(
+    handler: HuggingFaceRealtimeHandler, events: list[Event]
+) -> None:
+    """Accepted create, the user speaks, response.created, then cancelled: re-queued, then heard after the reply."""
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    server.before_create = lambda: server.push("input_audio_buffer.speech_started")
+    await _timer_done(handler)
+    await _until(lambda: "announce.sent" in _kinds(events))
+    server.finish_response("cancelled")
+    await _until(lambda: "announce.interrupted" in _kinds(events))
+    server.user_turn_ends()
+    await asyncio.sleep(0.3)  # the cancelled announcement did not answer the user's turn
+    assert len(_announcement_creates(server)) == 1
+    server.start_response()  # the reply to the user
+    server.finish_response()
+    await _play_announcement(server, events)
+
+    assert len(_announcement_creates(server)) == 2
+    assert _kinds(events) == [
+        "announce.queued",
+        "announce.sent",
+        "announce.interrupted",
+        "announce.sent",
+        "announce.heard",
+    ]
+    interrupted = next(e for e in events if e.kind == "announce.interrupted")
+    assert (interrupted.payload["reason"], interrupted.payload["counted"]) == ("response_cancelled", True)
+    server.close()
+    await session
+
+
+@pytest.mark.asyncio
+async def test_announcement_audio_holds_heard_until_played_and_a_cut_off_requeues(
+    handler: HuggingFaceRealtimeHandler, events: list[Event]
+) -> None:
+    """With audio deltas, heard waits for the estimated playback end; speech cutting the audio re-queues."""
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    await _timer_done(handler)
+    await _until(lambda: "announce.sent" in _kinds(events))
+    _push_audio(server, 2.0)
+    server.push("response.output_audio.done", response_id=server.active.id if server.active else "")
+    server.finish_response()
+    await asyncio.sleep(0.3)
+    assert "announce.heard" not in _kinds(events)  # about 1.7 s of audio still to play
+
+    server.user_turn_starts()  # the robot's playback is cut off
+    await _until(lambda: "announce.interrupted" in _kinds(events))
+    interrupted = next(e for e in events if e.kind == "announce.interrupted")
+    assert interrupted.payload["reason"] == "playback_interrupted"
+    assert any(e.kind == "conv.playback" and e.payload.get("interrupted") for e in events)
+
+    server.user_turn_ends()
+    server.start_response()
+    server.finish_response()
+    await _until(lambda: len(_announcement_creates(server)) == 2)
+    _push_audio(server, 0.2)
+    server.finish_response()
+    await _until(lambda: "announce.heard" in _kinds(events))
+    heard_at = next(e for e in events if e.kind == "announce.heard").ts_mono
+    last_playback = [e for e in events if e.kind == "conv.playback"][-1].payload["until"]
+    assert heard_at >= last_playback
+    server.close()
     await session

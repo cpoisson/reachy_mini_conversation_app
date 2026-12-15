@@ -43,7 +43,8 @@ Inject = Callable[[str, InjectMode, str], Awaitable[InjectOutcome]]
 SOURCE = "dispatcher"
 DEFAULT_QUIET_GAP_S = 0.6
 DEFAULT_MAX_RETRIES = 2
-# A turn the server never answers (no response, no empty transcript) stops blocking after this long.
+# A turn the server never answers (no response, no empty transcript) stops blocking after this long,
+# counted from the end of the user's speech.
 DEFAULT_TURN_TIMEOUT_S = 10.0
 _POLL_INTERVAL_S = 0.1
 _MAX_CLOSED_IDS = 512
@@ -207,7 +208,9 @@ class AnnouncementDispatcher:
         elif outcome.status == "created":
             self._start_speaking(item, outcome.response_id)
         else:
-            self._interrupt(outcome.status if outcome.reason is None else f"{outcome.status}:{outcome.reason}")
+            # The user heard nothing of it: try again without spending a retry; expires_at still bounds it.
+            reason = outcome.status if outcome.reason is None else f"{outcome.status}:{outcome.reason}"
+            self._interrupt(reason, counts=False)
 
     def _put_back(self, item: Announcement) -> None:
         if self._in_flight is item:
@@ -261,17 +264,19 @@ class AnnouncementDispatcher:
         self._in_flight = None
         self._publish("announce.heard", item, response_id=self._in_flight_response_id)
 
-    def _interrupt(self, reason: str) -> None:
+    def _interrupt(self, reason: str, *, counts: bool = True) -> None:
+        """Re-queue the item in flight; only a cut-off the user could hear (``counts``) spends a retry."""
         item = self._in_flight
         if item is None:
             return
         self._in_flight = None
-        item.attempts += 1
+        if counts:
+            item.attempts += 1
         if item.attempts > self.max_retries:
             self._publish("announce.interrupted", item, reason=reason, requeued=False)
             self._publish("announce.dropped", item, reason="retries_exhausted")
             return
-        self._publish("announce.interrupted", item, reason=reason, requeued=True)
+        self._publish("announce.interrupted", item, reason=reason, requeued=True, counted=counts)
         self._queue_item(item, first=True)
 
     def _close(self, call_id: str) -> None:
@@ -340,6 +345,8 @@ class AnnouncementDispatcher:
             return
         if state == "done":
             self._phase = _Phase.PLAYING
+        elif payload.get("reason") == "session_closed":
+            self._interrupt("session_closed", counts=False)
         else:
             self._interrupt(f"response_{state}")
 

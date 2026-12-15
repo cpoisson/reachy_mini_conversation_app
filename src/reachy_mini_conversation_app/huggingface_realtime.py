@@ -252,6 +252,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.inject,
                 can_create=self._can_create_response,
                 quiet_gap_s=config.ANNOUNCEMENT_QUIET_GAP_MS / 1000,
+                turn_timeout_s=config.ANNOUNCEMENT_TURN_TIMEOUT_S,
             )
         self._last_user_item_id: str | None = None
         self._user_turn_open = False
@@ -1008,9 +1009,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     ) -> InjectOutcome:
         """Add ``text`` as a marked user item; ``speak`` also starts a response, ``context`` only informs.
 
-        ``speak`` sends one ``response.create`` carrying the item as in-band input, so the item enters
-        history only if the server accepts the create, and tags the response with ``item_id``. No
-        per-response instructions: they would replace the session's persona. Raises if no session is open.
+        ``speak`` sends one ``response.create`` carrying the item as in-band input, tagged with ``item_id``.
+        This relies on the Hugging Face speech-to-speech server appending in-band ``response.input`` to the
+        conversation only when it accepts the create; OpenAI's Realtime API instead answers such input in a
+        fresh context. No per-response instructions: they would replace the session's persona. Raises if no
+        session is open.
         """
         connection = self.connection
         if not connection:
@@ -1030,15 +1033,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._announce_outcome = outcome
             self._explicit_response_pending = True
             self._mark_activity("background_event")
+            result = InjectOutcome("gave_up", reason="no_response_created")
             try:
                 await connection.response.create(
                     response={"input": [item], "metadata": {ANNOUNCE_METADATA_KEY: item_id or uuid.uuid4().hex}}
                 )
-                return await asyncio.wait_for(outcome, _RESPONSE_DONE_TIMEOUT)
+                result = await asyncio.wait_for(outcome, _RESPONSE_DONE_TIMEOUT)
             except asyncio.TimeoutError:
-                return InjectOutcome("gave_up", reason="no_response_created")
+                pass
             finally:
                 self._announce_outcome = None
+                if result.status != "created":
+                    # Otherwise the next automatic reply would be taken for this create during an NFC transition.
+                    self._explicit_response_pending = False
+            return result
 
     def _resolve_announce(self, outcome: InjectOutcome) -> None:
         if self._announce_outcome is not None and not self._announce_outcome.done():
@@ -1518,7 +1526,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 "announce_item_id": announce_item_id,
                             },
                         )
-                        self._set_user_turn("answered", event.response.id)
+                        if not self._server_speech:
+                            # A response started while the user is still talking is not the answer to their turn.
+                            self._set_user_turn("answered", event.response.id)
                         if announce_item_id is not None:
                             self._resolve_announce(InjectOutcome("created", response_id=event.response.id))
                         if self._nfc_transition and not self._explicit_response_pending:
@@ -1771,7 +1781,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._reset_listening()
                 if self._active_response_id is not None:
                     self.events.publish(
-                        "conv.response", "handler", {"state": "cancelled", "response_id": self._active_response_id}
+                        "conv.response",
+                        "handler",
+                        {"state": "cancelled", "response_id": self._active_response_id, "reason": "session_closed"},
                     )
                 self._set_user_turn("abandoned")
                 self._resolve_announce(InjectOutcome("gave_up", reason="session_closed"))

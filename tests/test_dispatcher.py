@@ -490,3 +490,39 @@ async def test_failed_injection_keeps_the_item_and_reports_nothing_sent(
     await dispatcher.pump()
     assert [item.text for item in dispatcher.pending] == ["pasta timer done", "meeting in 10 minutes"]
     assert "announce.sent" not in _announce_kinds(events)
+
+
+@pytest.mark.asyncio
+async def test_refusals_do_not_spend_retries(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """Three refused creates in a row, then an accepted one: the announcement is still heard."""
+    dispatcher.enqueue("pasta timer done")
+    robot.next_status = "rejected"
+    for _ in range(3):
+        clock.advance(1.0)
+        await dispatcher.pump()
+    robot.next_status = "created"
+    clock.advance(1.0)
+    await dispatcher.pump()
+    await _play_out(dispatcher, robot, clock, events, playback_s=0.5)
+
+    assert len(robot.injected) == 4
+    assert _announce_kinds(events)[-2:] == ["announce.sent", "announce.heard"]
+    assert [e.payload["counted"] for e in events if e.kind == "announce.interrupted"] == [False] * 3
+
+
+@pytest.mark.asyncio
+async def test_session_close_does_not_spend_a_retry(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """A response cut short by a closing session is re-queued without counting against the retries."""
+    dispatcher.enqueue("pasta timer done")
+    clock.advance(1.0)
+    await dispatcher.pump()
+    robot.bus.publish(
+        "conv.response",
+        "handler",
+        {"state": "cancelled", "response_id": _last_response_id(events), "reason": "session_closed"},
+    )
+    assert [item.attempts for item in dispatcher.pending] == [0]
