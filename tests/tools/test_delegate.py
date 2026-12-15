@@ -4,13 +4,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests.fake_decision_backend import FakeDecisionBackend
+from tests.fake_task_api import FakeTaskApi
 import reachy_mini_conversation_app.config as config_mod
 from reachy_mini_conversation_app.events import EventBus
-from reachy_mini_conversation_app.delegation import DelegationClient
-from reachy_mini_conversation_app.task_manager import TaskManager
 from reachy_mini_conversation_app.profile_store import write_profile
-from reachy_mini_conversation_app.task_backends import Rule, TasksConfig
+from reachy_mini_conversation_app.tasks.manager import TaskManager
 from reachy_mini_conversation_app.tools.delegate import Delegate
 from reachy_mini_conversation_app.profile_toolsets import write_profile_tool_override
 from reachy_mini_conversation_app.tools.core_tools import (
@@ -21,6 +19,8 @@ from reachy_mini_conversation_app.tools.core_tools import (
 )
 from reachy_mini_conversation_app.tools.task_cancel import TaskCancel
 from reachy_mini_conversation_app.tools.task_status import TaskStatus
+from reachy_mini_conversation_app.tasks.backends.config import Rule, TasksConfig
+from reachy_mini_conversation_app.tasks.backends.task_api import DelegationClient
 
 
 @pytest.mark.parametrize(
@@ -34,7 +34,7 @@ from reachy_mini_conversation_app.tools.task_status import TaskStatus
         (False, True, ["dance", "delegate"], False),
     ],
 )
-def test_delegate_is_offered_only_with_loaded_backends_and_the_dispatcher(
+def test_delegate_is_offered_only_with_loaded_backends_and_the_announcer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     loaded: bool,
@@ -73,7 +73,7 @@ async def test_delegate_without_a_backend_reports_an_error() -> None:
 @pytest.mark.asyncio
 async def test_delegate_hands_the_call_off_and_tasks_can_be_listed_and_cancelled(tmp_path: Path) -> None:
     """The call id becomes the task id; task_status lists it running, task_cancel sends DELETE."""
-    backend = FakeDecisionBackend()
+    backend = FakeTaskApi()
     client = DelegationClient(tmp_path / "timers.sqlite3", EventBus(), backend.backends(), transport=backend.transport)
     tasks = TaskManager(delegation=client, config=TasksConfig(backend.backends(), Rule("task-api")))
     deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), tasks=tasks)

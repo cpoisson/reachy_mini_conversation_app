@@ -23,11 +23,11 @@ from reachy_mini_conversation_app.utils import (
 )
 from reachy_mini_conversation_app.config import resolve_instance_path
 from reachy_mini_conversation_app.events import EventBus, JsonlTrace
-from reachy_mini_conversation_app.timers import TimerScheduler
-from reachy_mini_conversation_app.task_view import TaskView
-from reachy_mini_conversation_app.delegation import DelegationClient
-from reachy_mini_conversation_app.task_manager import DECISIONS_FILENAME, TaskManager
-from reachy_mini_conversation_app.task_backends import TasksConfig, TasksConfigError, load_tasks_config
+from reachy_mini_conversation_app.tasks.view import TaskView
+from reachy_mini_conversation_app.tasks.manager import DECISIONS_FILENAME, TaskManager
+from reachy_mini_conversation_app.tasks.backends.config import TasksConfig, TasksConfigError, load_tasks_config
+from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.task_api import DelegationClient
 
 
 if TYPE_CHECKING:

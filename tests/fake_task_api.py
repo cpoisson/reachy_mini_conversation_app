@@ -7,13 +7,13 @@ from collections.abc import AsyncIterator
 
 import httpx
 
-from reachy_mini_conversation_app.task_backends import Backend, TaskApiBackend
+from reachy_mini_conversation_app.tasks.backends.config import Backend, TaskApiBackend
 
 
 TERMINAL = {"done", "failed", "cancelled"}
 
 
-class FakeDecisionBackend:
+class FakeTaskApi:
     """Tasks, their event streams with ``Last-Event-ID`` resume, cancel, and failure switches the tests flip."""
 
     def __init__(self, token: str = "secret") -> None:

@@ -2,7 +2,7 @@ import asyncio
 import logging
 from typing import Any
 
-from reachy_mini_conversation_app.task_manager import TimerRequest
+from reachy_mini_conversation_app.tasks.manager import TimerRequest
 from reachy_mini_conversation_app.tools.core_tools import CURRENT_TOOL_CALL, Tool, ToolSpec, ToolDependencies
 
 

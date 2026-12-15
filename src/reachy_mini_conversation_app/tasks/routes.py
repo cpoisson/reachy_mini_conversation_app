@@ -6,7 +6,7 @@ from collections.abc import Callable, Awaitable
 
 from reachy_mini.io.jsonrpc import JsonRpcError
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
-from reachy_mini_conversation_app.task_view import TaskView
+from reachy_mini_conversation_app.tasks.view import TaskView
 
 
 PUSH_INTERVAL_S = 0.25  # a burst of events (an announcement's lifecycle) is pushed as one snapshot

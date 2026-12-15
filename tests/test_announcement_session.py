@@ -14,22 +14,22 @@ from collections.abc import Callable, AsyncIterator
 import numpy as np
 import pytest
 
-from tests.fake_decision_backend import FakeDecisionBackend
+from tests.fake_task_api import FakeTaskApi
 import reachy_mini_conversation_app.console as console_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.events import Event, EventBus, JsonlTrace
-from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.console import LocalStream
-from reachy_mini_conversation_app.delegation import DelegationClient
-from reachy_mini_conversation_app.task_manager import TaskManager
-from reachy_mini_conversation_app.task_backends import Rule, TasksConfig
+from reachy_mini_conversation_app.tasks.manager import TaskManager
 from reachy_mini_conversation_app.tools.delegate import Delegate
 from reachy_mini_conversation_app.tools.set_timer import SetTimer
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.tools.task_status import TaskStatus
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+from reachy_mini_conversation_app.tasks.backends.config import Rule, TasksConfig
+from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.task_api import DelegationClient
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     ToolState,
     ToolNotification,
@@ -379,8 +379,8 @@ async def test_announcement_audio_holds_heard_until_played_and_a_cut_off_requeue
 
     The cut-off comes once the audio has played for longer than the heard threshold, so it counts.
     """
-    assert handler.dispatcher is not None
-    handler.dispatcher.heard_after_s = 0.2
+    assert handler.announcer is not None
+    handler.announcer.heard_after_s = 0.2
     server = ScriptedServer()
     session = await _start(handler, server)
     await _timer_done(handler)
@@ -433,7 +433,7 @@ class App:
         self,
         path: Path,
         clock: Callable[[], float] = time.time,
-        backend: FakeDecisionBackend | None = None,
+        backend: FakeTaskApi | None = None,
         stale_after_s: float = 300.0,
     ) -> None:
         """Open the trace and the timer database under ``path``, and a delegate client when given a backend."""
@@ -619,8 +619,8 @@ async def test_timer_heard_then_cut_off_cues_once_and_is_never_dropped(
     monkeypatch.setattr(config, "ANNOUNCEMENT_HEARD_MS", 100)
     monkeypatch.setattr(hf_mod, "emotions_library", MagicMock())
     handler = app.handler()
-    assert handler.dispatcher is not None
-    handler.dispatcher.cued_gap_s = 0.1
+    assert handler.announcer is not None
+    handler.announcer.cued_gap_s = 0.1
     server = ScriptedServer()
     session = await _start(handler, server)
     _call_tool(server, "set_timer", "call-1", seconds=1, label="pasta")
@@ -645,8 +645,8 @@ async def test_normal_result_heard_then_cut_off_is_still_dropped_after_its_retri
     handler: HuggingFaceRealtimeHandler, events: list[Event]
 ) -> None:
     """A long-running tool's result, cut off after the heard threshold three times, is dropped without a cue."""
-    assert handler.dispatcher is not None
-    handler.dispatcher.heard_after_s = 0.1
+    assert handler.announcer is not None
+    handler.announcer.heard_after_s = 0.1
     server = ScriptedServer()
     session = await _start(handler, server)
     await _timer_done(handler)
@@ -680,8 +680,8 @@ async def test_quiet_gap_is_longer_after_a_conversation_turn_than_when_idle(
     first = next(e for e in events if e.kind == "announce.sent")
     assert first.ts_mono - reply_done.ts_mono >= 0.4
 
-    assert handler.dispatcher is not None
-    handler.dispatcher.conversation_window_s = 0.0  # as if the conversation ended long ago
+    assert handler.announcer is not None
+    handler.announcer.conversation_window_s = 0.0  # as if the conversation ended long ago
     await _timer_done(handler)
     await _until(lambda: _kinds(events).count("announce.sent") == 2)
     queued, second = [e for e in events if e.kind in ("announce.queued", "announce.sent")][-2:]
@@ -999,13 +999,13 @@ async def test_app_stop_traces_the_session_close_and_tool_cancels_as_shutdown(
 
 
 @pytest.fixture
-def backend() -> FakeDecisionBackend:
+def backend() -> FakeTaskApi:
     """Provide a decision backend knowing no task."""
-    return FakeDecisionBackend()
+    return FakeTaskApi()
 
 
 @pytest.fixture
-def delegating_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: FakeDecisionBackend) -> App:
+def delegating_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: FakeTaskApi) -> App:
     """Provide the app with a delegate client on the fake decision backend, and the delegate tool registered."""
     _configure(monkeypatch)
     tools: dict[str, Tool] = {"delegate": Delegate()}
@@ -1024,7 +1024,7 @@ def _close_app(app: App) -> None:
 
 
 @pytest.mark.asyncio
-async def test_delegated_answer_is_announced_once(delegating_app: App, backend: FakeDecisionBackend) -> None:
+async def test_delegated_answer_is_announced_once(delegating_app: App, backend: FakeTaskApi) -> None:
     """The backend's answer is spoken once; the call's trace is requested, accepted, assigned, routed, done."""
     app = delegating_app
     handler = app.handler()
@@ -1052,7 +1052,7 @@ async def test_delegated_answer_is_announced_once(delegating_app: App, backend: 
 
 @pytest.mark.asyncio
 async def test_question_from_the_service_is_spoken_at_high_priority_and_leaves_the_request_running(
-    delegating_app: App, backend: FakeDecisionBackend
+    delegating_app: App, backend: FakeTaskApi
 ) -> None:
     """input_required is asked aloud under the call id, but hearing it does not close the request."""
     app = delegating_app
@@ -1078,7 +1078,7 @@ async def test_question_from_the_service_is_spoken_at_high_priority_and_leaves_t
 
 @pytest.mark.asyncio
 async def test_question_is_dropped_once_replaced_resolved_or_its_task_ended(
-    delegating_app: App, backend: FakeDecisionBackend
+    delegating_app: App, backend: FakeTaskApi
 ) -> None:
     """Held while the user speaks: a newer question, input_resolved, then the task's end each drop the queued one."""
     app = delegating_app
@@ -1121,9 +1121,7 @@ async def test_question_is_dropped_once_replaced_resolved_or_its_task_ended(
 
 
 @pytest.mark.asyncio
-async def test_pending_question_is_asked_again_by_the_next_handler(
-    delegating_app: App, backend: FakeDecisionBackend
-) -> None:
+async def test_pending_question_is_asked_again_by_the_next_handler(delegating_app: App, backend: FakeTaskApi) -> None:
     """A backend restart drops the queued question; the next handler queues it again while it is still asked."""
     app = delegating_app
     handler = app.handler()
@@ -1145,7 +1143,7 @@ async def test_pending_question_is_asked_again_by_the_next_handler(
 
 @pytest.mark.asyncio
 async def test_answer_arriving_after_the_user_changed_subject_waits_for_the_next_gap(
-    delegating_app: App, backend: FakeDecisionBackend
+    delegating_app: App, backend: FakeTaskApi
 ) -> None:
     """The user talks about something else when the answer comes: it is spoken after their reply, not over it."""
     app = delegating_app
@@ -1173,9 +1171,7 @@ async def test_answer_arriving_after_the_user_changed_subject_waits_for_the_next
 
 
 @pytest.mark.asyncio
-async def test_corrected_request_announces_only_the_new_answer(
-    delegating_app: App, backend: FakeDecisionBackend
-) -> None:
+async def test_corrected_request_announces_only_the_new_answer(delegating_app: App, backend: FakeTaskApi) -> None:
     """replaces: the first request ends superseded (by the backend too), only the corrected one is announced."""
     app = delegating_app
     handler = app.handler()
@@ -1201,7 +1197,7 @@ async def test_corrected_request_announces_only_the_new_answer(
 @pytest.mark.parametrize("cause", ["failed", "unreachable"])
 @pytest.mark.asyncio
 async def test_failed_request_is_announced_in_one_sentence(
-    delegating_app: App, backend: FakeDecisionBackend, cause: str
+    delegating_app: App, backend: FakeTaskApi, cause: str
 ) -> None:
     """A failure without a spoken note, or a backend that cannot be reached, is announced in one sentence, once."""
     app = delegating_app
@@ -1227,7 +1223,7 @@ async def test_failed_request_is_announced_in_one_sentence(
 
 @pytest.mark.asyncio
 async def test_answer_arriving_during_a_backend_restart_is_announced_by_the_next_handler(
-    delegating_app: App, backend: FakeDecisionBackend
+    delegating_app: App, backend: FakeTaskApi
 ) -> None:
     """The request outlives the handler: an answer arriving while none listens is spoken in the next session."""
     app = delegating_app
@@ -1256,7 +1252,7 @@ async def test_answer_arriving_during_a_backend_restart_is_announced_by_the_next
 
 @pytest.mark.asyncio
 async def test_cancelling_an_answer_not_spoken_yet_drops_its_announcement(
-    delegating_app: App, backend: FakeDecisionBackend
+    delegating_app: App, backend: FakeTaskApi
 ) -> None:
     """The answer waits for the user to finish; they say 'never mind' (task_cancel): it is never spoken."""
     app = delegating_app
@@ -1285,7 +1281,7 @@ async def test_cancelling_an_answer_not_spoken_yet_drops_its_announcement(
 
 @pytest.mark.asyncio
 async def test_answer_left_unspoken_past_the_stale_limit_is_dropped_and_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: FakeDecisionBackend
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: FakeTaskApi
 ) -> None:
     """An answer the user kept talking over until the request was 5 min old is dropped (expired), not kept."""
     _configure(monkeypatch)
@@ -1309,7 +1305,7 @@ async def test_answer_left_unspoken_past_the_stale_limit_is_dropped_and_closed(
 
 @pytest.mark.asyncio
 async def test_answer_to_a_request_asked_a_while_ago_recalls_the_question(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: FakeDecisionBackend
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: FakeTaskApi
 ) -> None:
     """Asked 2 min before the app restarted, answered after: the robot is told to recall what was asked."""
     _configure(monkeypatch)

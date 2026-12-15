@@ -10,7 +10,7 @@ the item is queued again. A cut-off spends a retry only once the user heard a se
 cut sooner, its input is taken back out of the conversation, so the model does not know what the
 user never heard. A high-priority item is never dropped for retries, and after two counted cut-offs
 the robot shows it is waiting to speak and holds the item for a longer silence. A queued item the
-conversation already told the user about (see :meth:`AnnouncementDispatcher.heard_in_conversation`)
+conversation already told the user about (see :meth:`Announcer.heard_in_conversation`)
 is not said again.
 """
 
@@ -94,7 +94,7 @@ class _Phase(Enum):
     PLAYING = "playing"  # response done, audio still playing
 
 
-class AnnouncementDispatcher:
+class Announcer:
     """Queue announcements and send each one when the robot can speak without talking over anyone."""
 
     def __init__(

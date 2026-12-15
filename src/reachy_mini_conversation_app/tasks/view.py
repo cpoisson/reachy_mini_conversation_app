@@ -14,11 +14,11 @@ from dataclasses import field, asdict, dataclass
 from collections.abc import Callable
 
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.timers import SOURCE as TIMERS_SOURCE
-from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer
-from reachy_mini_conversation_app.delegation import SOURCE as DELEGATE_SOURCE
-from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, Delegation
-from reachy_mini_conversation_app.task_manager import TaskManager
+from reachy_mini_conversation_app.tasks.manager import TaskManager
+from reachy_mini_conversation_app.tasks.backends.timers import SOURCE as TIMERS_SOURCE
+from reachy_mini_conversation_app.tasks.backends.timers import TIMER_TOOL_NAME, Timer
+from reachy_mini_conversation_app.tasks.backends.task_api import SOURCE as DELEGATE_SOURCE
+from reachy_mini_conversation_app.tasks.backends.task_api import DELEGATE_TOOL_NAME, Delegation
 
 
 TaskKind = Literal["timer", "delegate", "tool"]

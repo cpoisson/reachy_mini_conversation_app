@@ -4,10 +4,10 @@ import time
 import logging
 from typing import TYPE_CHECKING, Any, Dict
 
-from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer, TimerScheduler
-from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, Delegation
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.tools.tool_constants import ToolState, SystemTool
+from reachy_mini_conversation_app.tasks.backends.timers import TIMER_TOOL_NAME, Timer, TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.task_api import DELEGATE_TOOL_NAME, Delegation
 
 
 if TYPE_CHECKING:

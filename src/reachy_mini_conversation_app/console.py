@@ -42,9 +42,9 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_language, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32
-from reachy_mini_conversation_app.task_view import TaskView
+from reachy_mini_conversation_app.tasks.view import TaskView
 from reachy_mini_conversation_app.rfid_routes import RfidController, register_rfid_methods
-from reachy_mini_conversation_app.task_routes import register_task_methods
+from reachy_mini_conversation_app.tasks.routes import register_task_methods
 from reachy_mini_conversation_app.memory_routes import register_memory_methods
 from reachy_mini_conversation_app.profile_store import canonical_profile_name
 from reachy_mini_conversation_app.vision_routes import register_vision_methods

@@ -9,8 +9,8 @@ from fastapi.testclient import TestClient
 
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini_conversation_app.events import EventBus
-from reachy_mini_conversation_app.task_view import TaskView
-from reachy_mini_conversation_app.task_routes import PUSH_INTERVAL_S, register_task_methods
+from reachy_mini_conversation_app.tasks.view import TaskView
+from reachy_mini_conversation_app.tasks.routes import PUSH_INTERVAL_S, register_task_methods
 
 
 def _start_timer(bus: EventBus, call_id: str) -> None:

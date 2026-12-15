@@ -40,19 +40,16 @@ import httpx
 
 from reachy_mini_conversation_app.config import DEFAULT_DELEGATE_STALE_AFTER_S, DEFAULT_DELEGATE_CONNECT_BUDGET_S
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.timers import FINAL_DROP_REASONS
 from reachy_mini_conversation_app.mcp_client import is_local_network_host
-from reachy_mini_conversation_app.task_backends import (
+from reachy_mini_conversation_app.tasks.backends.config import (
     Backend,
-    ChatError,
     LocalBackend,
     OpenAIBackend,
     TaskApiBackend,
     backend_type,
-    to_speakable,
-    answer_prompt,
-    chat_completion,
 )
+from reachy_mini_conversation_app.tasks.backends.openai import ChatError, to_speakable, answer_prompt, chat_completion
+from reachy_mini_conversation_app.tasks.backends.timers import FINAL_DROP_REASONS
 
 
 logger = logging.getLogger(__name__)
