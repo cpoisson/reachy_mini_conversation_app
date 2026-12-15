@@ -40,7 +40,11 @@ ssh pollen@reachy-mini.local 'sed -i "/^ANNOUNCEMENT_DISPATCHER_ENABLED=/d" ~/.c
 curl -X POST http://reachy-mini.local:8000/api/apps/restart-current-app
 ```
 
-`ANNOUNCEMENT_QUIET_GAP_MS` (default 600) and `ANNOUNCEMENT_TURN_TIMEOUT_S` (default 10) go in the same `.env`.
+`ANNOUNCEMENT_QUIET_GAP_MS` (default 600), `ANNOUNCEMENT_TURN_TIMEOUT_S` (default 10) and `TIMER_STALE_AFTER_S`
+(default 600) go in the same `.env`.
+
+With the dispatcher on, timers are kept in `timers.sqlite3` in the settings directory, so they outlive a
+backend restart and an app restart (builds from #8 on).
 
 ## The trace
 
@@ -66,6 +70,16 @@ Run each step with the dispatcher on, then off. Note what you heard and keep the
 | c | Set a 30 s timer, then ask a long question at about 20 s ("Tell me the whole story of the Moon landing"), so the timer ends while the robot answers. | The robot finishes its answer, its audio ends, then after a short pause it announces the timer. | The announcement follows the end of the answer's generation, which comes before its audio ends: the announcement plays right after the answer, with no pause. |
 | d | Set a 10 s timer; when the robot starts announcing it, talk over it for a few seconds ("wait, wait, I'm not done"). | The announcement stops (a very short word may not stop it; it then counts as heard); once you are done and it has answered you, the robot says it again (at most two more times). Trace: `announce.interrupted` with `counted: true`, then a new `announce.sent`. | The announcement stops and is not repeated. |
 | e | Set a 60 s timer, then say "cancel the timer" before it ends. | Nothing is announced. Trace: `task.cancelled` with `reason: "user"`, no `announce.sent` for it. | Nothing is announced. |
+| f | "Set a pasta timer for 2 minutes." Then: "Make it 1 minute instead." Wait 2 minutes. | One announcement, about 1 minute after the correction; nothing at 2 minutes. Trace: `task.superseded` for the first timer with `by` the second's id, `task.done` only for the second. | Usually two timers: the robot announces at 1 and at 2 minutes. |
+
+## UC1: timers and restarts
+
+| Step | What you do | Dispatcher on | Dispatcher off (#619) |
+|---|---|---|---|
+| r | "Set a timer for 2 minutes." Then change the language in the settings page (the conversation reconnects). Wait. | The timer is still announced, about 2 minutes after it was set (in the new language). Trace: `conv.session` `closed` with `reason: "restart"`, `cause: "language_changed"`, then `conv.session` `open`; `task.done` from `timers`, then `announce.heard`. | The timer is lost. Trace: `task.cancelled` with `reason: "restart"`. |
+| s | "Set a timer for 1 minute." Stop the app, wait 1.5 minutes, start it again. | Soon after the start, the robot says the timer rang about 30 s ago. Past 10 minutes (`TIMER_STALE_AFTER_S`) it says nothing: `announce.dropped` with `reason: "stale"`. | The timer is lost. |
+
+Ask "what timers are running?" at any point: `task_status` lists the app's timers with the time left.
 
 In the trace, an announcement goes through `announce.queued`, `announce.sent`, then `announce.heard`, or
 `announce.interrupted` and back to `sent`, or `announce.dropped`. With the dispatcher off there are no
