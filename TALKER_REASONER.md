@@ -23,6 +23,8 @@ fixed reply, an OpenAI-compatible endpoint, or an agent gateway speaking the tas
 feature flag (`ANNOUNCER_ENABLED`), the app behaves as in #619.
 
 The branch is rebased or merged forward when Pollen's branches move.
+`scripts/check_fork_only_changes.py` checks that a branch based on `talker-reasoner` changes, in files that
+come from Pollen, only lines this fork added (`git blame` against the fork base).
 
 ## Running it
 
