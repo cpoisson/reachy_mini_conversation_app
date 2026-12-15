@@ -47,6 +47,23 @@ class TaskCancel(Tool):
         if not tool_id:
             return {"error": "Tool ID is required."}
 
+        if deps.timers is not None:
+            active = deps.timers.find_active(tool_id)
+            timer = deps.timers.cancel(active.id) if active is not None else deps.timers.get(tool_id)
+            if timer is not None:
+                if timer.state != "scheduled":
+                    return {
+                        "status": timer.state,
+                        "message": f"Timer {timer.id} is not running (status: {timer.state}).",
+                        "tool_id": timer.id,
+                    }
+                return {
+                    "status": "cancelled",
+                    "message": f"Timer '{timer.label or timer.id}' has been cancelled.",
+                    "tool_id": timer.id,
+                    "tool_name": "set_timer",
+                }
+
         tool = tool_manager.get_tool(tool_id)
 
         if not tool:

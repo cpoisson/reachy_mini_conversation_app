@@ -15,6 +15,7 @@ from pydantic import Field, BaseModel, PrivateAttr
 
 from reachy_mini_conversation_app.events import EventBus, compact
 from reachy_mini_conversation_app.tools.core_tools import (
+    TOOL_CALL_ID,
     ToolDependencies,
     _safe_load_obj,
     dispatch_tool_call,
@@ -75,7 +76,7 @@ class BackgroundTool(ToolNotification):
     started_at: float = Field(default_factory=time.monotonic)
     completed_at: Optional[float] = None
     _task: Optional[asyncio.Task[None]] = PrivateAttr(default=None)
-    _cancel_reason: str = PrivateAttr(default="user")  # user, timeout or shutdown
+    _cancel_reason: str = PrivateAttr(default="user")  # user, timeout, restart or shutdown
 
     @property
     def tool_id(self) -> str:
@@ -209,6 +210,7 @@ class BackgroundToolManager(BaseModel):
         tool_call_routine: ToolCallRoutine,
     ) -> None:
         """Execute the tool and handle completion."""
+        TOOL_CALL_ID.set(background_tool.id)
         result: dict[str, Any] = await tool_call_routine(self)
         background_tool.completed_at = time.monotonic()
         error = result.get("error")
@@ -270,7 +272,7 @@ class BackgroundToolManager(BaseModel):
         Args:
             tool_id: The tool ID to cancel
             log: Whether to log the cancellation
-            reason: Why it is cancelled (user, timeout or shutdown), reported in task.cancelled
+            reason: Why it is cancelled (user, timeout, restart or shutdown), reported in task.cancelled
 
         Returns:
             True if cancelled, False if tool not found or not running
@@ -334,8 +336,8 @@ class BackgroundToolManager(BaseModel):
             self._max_tool_memory_seconds,
         )
 
-    async def shutdown(self) -> None:
-        """Cancel all background tasks (listener, cleanup) and running tools."""
+    async def shutdown(self, reason: str = "shutdown") -> None:
+        """Cancel all background tasks (listener, cleanup) and running tools, for ``reason`` (restart or shutdown)."""
         for task in self._lifecycle_tasks:
             task.cancel()
         for task in self._lifecycle_tasks:
@@ -346,7 +348,7 @@ class BackgroundToolManager(BaseModel):
         self._lifecycle_tasks.clear()
 
         for tool_id in list(self._tools):
-            await self.cancel_tool(tool_id, log=False, reason="shutdown")
+            await self.cancel_tool(tool_id, log=False, reason=reason)
 
         logger.info("BackgroundToolManager shut down")
 

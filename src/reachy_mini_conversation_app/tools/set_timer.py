@@ -2,13 +2,22 @@ import asyncio
 import logging
 from typing import Any
 
-from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
+from reachy_mini_conversation_app.config import config
+from reachy_mini_conversation_app.tools.core_tools import TOOL_CALL_ID, Tool, ToolSpec, ToolDependencies
 
 
 logger = logging.getLogger(__name__)
 
 # task_status keeps finished tasks for an hour, so a longer timer could not be recalled.
 _MAX_SECONDS = 3600
+_REPLACES_HINT = (
+    " To change a timer already set ('make it 5 minutes instead'), call set_timer again with the new duration "
+    "and `replaces` set to that timer's timer_id or label: the old timer is dropped and will not ring."
+)
+_REPLACES_PROPERTY = {
+    "type": "string",
+    "description": "The timer_id or label of a running timer this one replaces; omit for a new timer.",
+}
 
 
 class SetTimer(Tool):
@@ -35,8 +44,23 @@ class SetTimer(Tool):
     }
     long_running = True
 
+    def spec(self) -> ToolSpec:
+        """Offer ``replaces`` only with the announcement dispatcher on, where the app's scheduler keeps timers."""
+        spec = super().spec()
+        if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
+            spec["description"] += _REPLACES_HINT
+            spec["parameters"] = {
+                **self.parameters_schema,
+                "properties": {**self.parameters_schema["properties"], "replaces": _REPLACES_PROPERTY},
+            }
+        return spec
+
+    def runs_in_background(self, deps: ToolDependencies) -> bool:
+        """With the app's timer scheduler, the timer is set at once and the scheduler reports when it rings."""
+        return deps.timers is None
+
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
-        """Sleep for the requested time, then report the timer as done."""
+        """Set the timer in the app's scheduler, or sleep for the requested time and report it done."""
         try:
             seconds = int(kwargs["seconds"])
         except (KeyError, TypeError, ValueError):
@@ -44,6 +68,15 @@ class SetTimer(Tool):
         if not 1 <= seconds <= _MAX_SECONDS:
             return {"error": f"seconds must be between 1 and {_MAX_SECONDS}"}
         label = str(kwargs.get("label") or "").strip()
-        logger.info("Tool call: set_timer seconds=%d label=%s", seconds, label)
-        await asyncio.sleep(seconds)
-        return {"done": True, "seconds": seconds, "label": label}
+        replaces = str(kwargs.get("replaces") or "").strip() or None
+        logger.info("Tool call: set_timer seconds=%d label=%s replaces=%s", seconds, label, replaces)
+        if deps.timers is None:
+            await asyncio.sleep(seconds)
+            return {"done": True, "seconds": seconds, "label": label}
+        timer, replaced = deps.timers.schedule(seconds, label, call_id=TOOL_CALL_ID.get(), replaces=replaces)
+        result: dict[str, Any] = {"status": "scheduled", "timer_id": timer.id, "seconds": seconds, "label": label}
+        if replaced is not None:
+            result["replaced"] = replaced.id
+        elif replaces is not None:
+            result["note"] = f"No running timer matched {replaces!r}; this one was added."
+        return result

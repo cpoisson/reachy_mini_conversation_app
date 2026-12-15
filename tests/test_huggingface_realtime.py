@@ -1140,7 +1140,9 @@ async def test_run_session_starts_long_running_tool_as_such(monkeypatch: Any) ->
         monkeypatch,
         (_FakeEvent("response.function_call_arguments.done", name="slow", arguments="{}", call_id="c1"),),
     )
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"slow": SimpleNamespace(long_running=True)})
+    monkeypatch.setattr(
+        hf_mod.core_tools, "get_tools", lambda: {"slow": SimpleNamespace(runs_in_background=lambda _deps: True)}
+    )
     start_tool = AsyncMock(return_value=SimpleNamespace(tool_id="slow-1"))
     monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
 

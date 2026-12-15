@@ -431,7 +431,8 @@ async def test_item_superseded_by_task_id_while_queued_is_dropped(
     clock.advance(1.0)
     await dispatcher.pump()
     assert robot.injected == [("other timer done", "speak")]
-    assert [e.correlation_id for e in events if e.kind == "announce.dropped"] == ["call-1"]
+    dropped = [e for e in events if e.kind == "announce.dropped"]
+    assert [(e.correlation_id, e.payload["reason"]) for e in dropped] == [("call-1", "superseded")]
     queued = next(e for e in events if e.kind == "announce.queued")
     assert (queued.payload["text"], queued.payload["task_id"]) == ("old timer done", "t1")
 
@@ -450,6 +451,38 @@ async def test_expired_item_is_dropped(
     await dispatcher.pump()
     assert robot.injected == []
     assert [e.payload.get("reason") for e in events if e.kind == "announce.dropped"] == ["expired"]
+
+
+@pytest.mark.asyncio
+async def test_item_already_expired_when_queued_is_dropped_as_stale(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, clock: FakeClock, events: list[Event]
+) -> None:
+    """A timer that rang too long ago (past its expires_at on arrival) is dropped at once, with its task id."""
+    dispatcher.enqueue("timer rang 15 min ago", correlation_id="call-1", task_id="timer-1", expires_at=clock.now - 1)
+    clock.advance(5.0)
+    await dispatcher.pump()
+    assert robot.injected == []
+    dropped = [e for e in events if e.kind == "announce.dropped"]
+    assert [(e.payload["reason"], e.payload["task_id"]) for e in dropped] == [("stale", "timer-1")]
+
+
+@pytest.mark.asyncio
+async def test_close_drops_what_is_queued_or_in_flight(
+    dispatcher: AnnouncementDispatcher, robot: FakeHandler, bus: EventBus, clock: FakeClock, events: list[Event]
+) -> None:
+    """A handler replaced by a backend restart closes its dispatcher, once: every unheard item is reported dropped."""
+    dispatcher.enqueue("first", correlation_id="call-1")
+    dispatcher.enqueue("second", correlation_id="call-2")
+    clock.advance(1.0)
+    await dispatcher.pump()
+    assert robot.injected == [("first", "speak")]
+
+    dispatcher.close("restart")
+    dispatcher.close("restart")
+
+    dropped = [e for e in events if e.kind == "announce.dropped"]
+    assert [(e.correlation_id, e.payload["reason"]) for e in dropped] == [("call-1", "restart"), ("call-2", "restart")]
+    assert dispatcher.pending == []
 
 
 @pytest.mark.asyncio

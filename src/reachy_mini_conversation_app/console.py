@@ -321,10 +321,10 @@ class LocalStream:
         self._install_handler(handler)
         return handler
 
-    async def _shutdown_active_handler(self) -> None:
-        """Best-effort shutdown for the currently active handler."""
+    async def _shutdown_active_handler(self, restart_cause: str) -> None:
+        """Best-effort shutdown of the active handler, which a new one replaces for ``restart_cause``."""
         try:
-            await self.handler.shutdown()
+            await self.handler.shutdown(restart_cause)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -361,7 +361,7 @@ class LocalStream:
         """Ask the startup loop to rebuild the backend and stop the current handler."""
         self._set_backend_connection_state("connecting")
         self._restart_requested.set()
-        await self._shutdown_active_handler()
+        await self._shutdown_active_handler(reason)
 
     async def _sleep_or_restart_requested(self, delay: float) -> None:
         """Sleep for a retry interval, waking early if a restart is requested."""
@@ -899,7 +899,7 @@ class LocalStream:
         """Start the realtime handler and keep settings UI alive after backend failures."""
         while not self._stop_event.is_set():
             if self._restart_requested.is_set():
-                await self._shutdown_active_handler()
+                await self._shutdown_active_handler("backend_restart")
                 if not self._can_rebuild_handler():
                     self._restart_requested.clear()
                     self._set_backend_connection_state("restart_required")

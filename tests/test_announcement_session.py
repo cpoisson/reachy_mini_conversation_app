@@ -1,9 +1,12 @@
 """The announcement dispatcher wired to the real handler and response sender, against a scripted server."""
 
+import json
+import time
 import base64
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from pathlib import Path
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 from collections.abc import Callable, AsyncIterator
@@ -12,11 +15,18 @@ import numpy as np
 import pytest
 
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
+from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.events import Event
-from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.events import Event, EventBus, JsonlTrace
+from reachy_mini_conversation_app.timers import TimerScheduler
+from reachy_mini_conversation_app.tools.set_timer import SetTimer
+from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
-from reachy_mini_conversation_app.tools.background_tool_manager import ToolState, ToolNotification
+from reachy_mini_conversation_app.tools.background_tool_manager import (
+    ToolState,
+    ToolNotification,
+    BackgroundToolManager,
+)
 
 
 class ScriptedServer:
@@ -73,9 +83,12 @@ class ScriptedServer:
         self.push("input_audio_buffer.speech_stopped")
         self.push("conversation.item.input_audio_transcription.completed", transcript=transcript, item_id="turn")
 
-    def close(self) -> None:
-        """End the session."""
+    def close(self) -> "asyncio.Future[None]":
+        """End the session; awaitable, like the connection's close."""
         self._events.put_nowait(None)
+        closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        closed.set_result(None)
+        return closed
 
     def __aiter__(self) -> "ScriptedServer":
         """Iterate over the scripted events."""
@@ -97,17 +110,23 @@ def _client(server: ScriptedServer) -> Any:
     return SimpleNamespace(realtime=SimpleNamespace(connect=connect))
 
 
-@pytest.fixture
-def handler(monkeypatch: pytest.MonkeyPatch) -> HuggingFaceRealtimeHandler:
-    """Build a handler with the dispatcher on and a 50 ms quiet gap, ready to run sessions."""
+def _configure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dispatcher on with a 50 ms quiet gap; no instructions, tools specs, greeting or gestures."""
     monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", True)
     monkeypatch.setattr(config, "ANNOUNCEMENT_QUIET_GAP_MS", 50)
     monkeypatch.setattr(config, "GESTURES_ENABLED", False)
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
     monkeypatch.setattr(hf_mod, "get_session_greeting_prompt", lambda: "")
+    # The tool manager's listener would answer tool calls on the scripted server; these tests do not need it.
+    monkeypatch.setattr(BackgroundToolManager, "start_up", MagicMock())
+
+
+@pytest.fixture
+def handler(monkeypatch: pytest.MonkeyPatch) -> HuggingFaceRealtimeHandler:
+    """Build a handler with the dispatcher on and a 50 ms quiet gap, ready to run sessions."""
+    _configure(monkeypatch)
     built = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
-    monkeypatch.setattr(type(built.tool_manager), "start_up", MagicMock())
     monkeypatch.setattr(type(built.tool_manager), "shutdown", AsyncMock())
     return built
 
@@ -366,3 +385,170 @@ async def test_announcement_audio_holds_heard_until_played_and_a_cut_off_requeue
     assert heard_at >= last_playback
     server.close()
     await session
+
+
+class SlowTool(Tool):
+    """A long-running tool that never finishes on its own."""
+
+    name = "slow"
+    description = "Runs until cancelled."
+    parameters_schema: dict[str, Any] = {"type": "object", "properties": {}}
+    long_running = True
+
+    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
+        """Wait until cancelled."""
+        await asyncio.sleep(3600)
+        return {}
+
+
+class App:
+    """What outlives a backend restart: the event bus, its JSONL trace and the timer store."""
+
+    def __init__(self, path: Path, clock: Callable[[], float] = time.time) -> None:
+        """Open the trace and the timer database under ``path``."""
+        self.bus = EventBus()
+        self.events: list[Event] = []
+        self.bus.subscribe(self.events.append)
+        self.trace_path = path / "events.jsonl"
+        self.trace = JsonlTrace(self.trace_path)
+        self.bus.subscribe(self.trace)
+        self.timers = TimerScheduler(path / "timers.sqlite3", self.bus, clock=clock)
+
+    def handler(self) -> HuggingFaceRealtimeHandler:
+        """Build a handler on the app's bus, as the console does on every backend restart."""
+        deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=self.timers)
+        return HuggingFaceRealtimeHandler(deps, events=self.bus)
+
+    def traced(self) -> list[dict[str, Any]]:
+        """Close the trace and return what it holds."""
+        self.trace.close()
+        return [json.loads(line) for line in self.trace_path.read_text().splitlines()]
+
+    def announced(self) -> list[str]:
+        """Return the kinds of the announcement events, in order."""
+        return [e.kind for e in self.events if e.kind.startswith("announce.")]
+
+
+@pytest.fixture
+def app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> App:
+    """Provide the app-level bus, trace and timers, with set_timer and a never-ending tool registered."""
+    _configure(monkeypatch)
+    tools: dict[str, Tool] = {"set_timer": SetTimer(), "slow": SlowTool()}
+    monkeypatch.setattr(core_tools, "get_tools", lambda: tools)
+    return App(tmp_path)
+
+
+def _call_tool(server: ScriptedServer, name: str, call_id: str, **arguments: Any) -> None:
+    server.push("response.function_call_arguments.done", name=name, arguments=json.dumps(arguments), call_id=call_id)
+
+
+@pytest.mark.asyncio
+async def test_timer_survives_a_backend_restart_and_restart_cancels_are_traced(app: App) -> None:
+    """UC1 restart: a language change rebuilds the handler; the timer still rings in the new session, once.
+
+    The long-running tool the restart cancels, and the session it closes, are in the trace.
+    """
+    first_handler = app.handler()
+    first = ScriptedServer()
+    session = await _start(first_handler, first)
+    _call_tool(first, "set_timer", "call-1", seconds=1, label="pasta")
+    _call_tool(first, "slow", "call-2")
+    await _until(lambda: len(app.timers.recent()) == 1)
+    await _until(lambda: any(e.kind == "tool.accepted" and e.correlation_id == "call-2" for e in app.events))
+
+    await first_handler.shutdown("language_changed")
+    await session
+    await _until(lambda: app.timers.unannounced() != [])  # rings while no handler is listening
+
+    second_handler = app.handler()
+    second = ScriptedServer()
+    session = await _start(second_handler, second)
+    await _play_announcement(second, app.events)
+    second.close()
+    await session
+
+    timer = app.timers.recent()[0]
+    assert timer.state == "announced" and timer.call_id == "call-1"
+    assert _announcement_creates(first) == [] and len(_announcement_creates(second)) == 1
+    assert app.announced() == ["announce.queued", "announce.sent", "announce.heard"]
+    trace = app.traced()
+    cancelled = [e for e in trace if e["kind"] == "task.cancelled"]
+    assert [(e["correlation_id"], e["payload"]["reason"]) for e in cancelled] == [("call-2", "restart")]
+    sessions = [e["payload"] for e in trace if e["kind"] == "conv.session"]
+    assert sessions[1] == {"state": "closed", "reason": "restart", "cause": "language_changed"}
+    assert [e["kind"] for e in trace if e["correlation_id"] == "call-1" and e["source"] == "timers"] == [
+        "task.scheduled",
+        "task.done",
+    ]
+    app.timers.close()
+
+
+@pytest.mark.asyncio
+async def test_correcting_a_timer_announces_only_the_new_one(app: App) -> None:
+    """UC1f: 'make it 2 seconds instead' supersedes the first timer, which never rings."""
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "set_timer", "call-1", seconds=1, label="pasta")
+    await _until(lambda: len(app.timers.recent()) == 1)
+    _call_tool(server, "set_timer", "call-2", seconds=2, label="pasta", replaces="pasta")
+    await _play_announcement(server, app.events)
+    server.close()
+    await session
+
+    old, new = sorted(app.timers.recent(), key=lambda timer: timer.created_at)
+    assert (old.state, old.superseded_by, new.state) == ("superseded", new.id, "announced")
+    assert [e.correlation_id for e in app.events if e.kind == "announce.queued"] == ["call-2"]
+    assert [e.correlation_id for e in app.events if e.kind == "task.done" and e.source == "timers"] == ["call-2"]
+    app.timers.close()
+
+
+async def _app_restart_with_a_timer_due(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ago_s: float) -> App:
+    """Set a 2 min timer in one app run, then start the next run once it has been due for ``ago_s``."""
+    _configure(monkeypatch)
+    previous = App(tmp_path, clock=lambda: time.time() - 120 - ago_s)
+    previous.timers.schedule(120, "pasta", call_id="call-1")
+    previous.timers.close()
+    previous.trace.close()
+    return App(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_timer_due_during_an_app_restart_is_announced_late_saying_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reloaded after an app restart, a timer 20 s overdue rings at once and the robot says how late it is."""
+    app = await _app_restart_with_a_timer_due(tmp_path, monkeypatch, ago_s=20)
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    await _play_announcement(server, app.events)
+    server.close()
+    await session
+
+    queued = next(e for e in app.events if e.kind == "announce.queued")
+    assert "It rang 20 s ago" in queued.payload["text"]
+    done = next(e for e in app.events if e.kind == "task.done")
+    assert 20 <= done.payload["late_s"] < 21
+    assert app.timers.recent()[0].state == "announced"
+    app.timers.close()
+
+
+@pytest.mark.asyncio
+async def test_timer_overdue_past_the_stale_limit_is_dropped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A timer due 15 minutes ago (limit 10) is not announced: announce.dropped stale, and the timer is closed."""
+    app = await _app_restart_with_a_timer_due(tmp_path, monkeypatch, ago_s=15 * 60)
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    await _until(lambda: "announce.dropped" in app.announced())
+    await asyncio.sleep(0.2)
+    server.close()
+    await session
+
+    dropped = next(e for e in app.events if e.kind == "announce.dropped")
+    assert dropped.payload["reason"] == "stale" and dropped.correlation_id == "call-1"
+    assert app.announced() == ["announce.queued", "announce.dropped"]
+    assert server.creates == []
+    assert app.timers.recent()[0].state == "dropped"
+    app.timers.close()

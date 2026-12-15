@@ -2,6 +2,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from reachy_mini_conversation_app.events import EventBus
+from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.task_cancel import TaskCancel
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
@@ -69,3 +71,21 @@ async def test_task_cancel_failure() -> None:
     manager.cancel_tool = AsyncMock(return_value=False)
     result = await TaskCancel()(_deps(), tool_id="1", tool_manager=manager)
     assert "error" in result
+
+
+@pytest.mark.asyncio
+async def test_task_cancel_cancels_an_app_timer_by_id_or_label() -> None:
+    """A timer kept by the app's scheduler is cancelled by its id, or by its label, and then reported closed."""
+    timers = TimerScheduler(":memory:", EventBus())
+    pasta, _ = timers.schedule(120, "pasta")
+    tea, _ = timers.schedule(60, "tea")
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=timers)
+
+    by_id = await TaskCancel()(deps, tool_id=pasta.id, tool_manager=MagicMock())
+    by_label = await TaskCancel()(deps, tool_id="Tea", tool_manager=MagicMock())
+    again = await TaskCancel()(deps, tool_id=pasta.id, tool_manager=MagicMock())
+
+    assert by_id["status"] == "cancelled" and by_id["tool_id"] == pasta.id
+    assert by_label["status"] == "cancelled" and by_label["tool_id"] == tea.id
+    assert again["status"] == "cancelled" and "not running" in again["message"]
+    assert timers.recent()[0].state == "cancelled"

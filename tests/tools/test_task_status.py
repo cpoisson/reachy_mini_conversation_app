@@ -3,6 +3,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from reachy_mini_conversation_app.events import EventBus
+from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.task_status import TaskStatus
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
@@ -98,3 +100,25 @@ async def test_task_status_recalls_long_tasks_finished_earlier() -> None:
 
     assert (result["status"], result["tools"]) == ("idle", [])
     assert [(task["name"], task["result"]) for task in result["finished"]] == [("compose_song", {"title": "Wiggle"})]
+
+
+@pytest.mark.asyncio
+async def test_task_status_lists_app_timers_running_and_finished() -> None:
+    """Timers kept by the app's scheduler show as tasks: a running one with its time left, a replaced one finished."""
+    timers = TimerScheduler(":memory:", EventBus())
+    old, _ = timers.schedule(120, "pasta")
+    new, _ = timers.schedule(300, "pasta", replaces="pasta")
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=timers)
+    manager = MagicMock()
+    manager.get_all_tools.return_value = []
+    manager.get_tool.return_value = None
+
+    listed = await TaskStatus()(deps, tool_manager=manager)
+    single = await TaskStatus()(deps, tool_id=old.id, tool_manager=manager)
+
+    assert listed["status"] == "running" and listed["count"] == 1
+    assert listed["tools"][0]["tool_id"] == new.id
+    assert listed["tools"][0]["name"] == "set_timer"
+    assert 299 <= listed["tools"][0]["remaining_seconds"] <= 300
+    assert listed["finished"][0]["tool_id"] == old.id
+    assert single["status"] == "superseded" and single["replaced_by"] == new.id
