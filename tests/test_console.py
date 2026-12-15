@@ -17,8 +17,11 @@ from fastapi.testclient import TestClient
 from reachy_mini.io.jsonrpc import JsonRpcError
 import reachy_mini_conversation_app.console as console_mod
 from reachy_mini_conversation_app.config import HF_AVAILABLE_VOICES, config
+from reachy_mini_conversation_app.events import EventBus
+from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
+from reachy_mini_conversation_app.task_view import TaskView
 from reachy_mini_conversation_app.rfid_routes import RfidController
 from reachy_mini_conversation_app.profile_voices import read_profile_voice_override
 from reachy_mini_conversation_app.settings_store import read_settings
@@ -1238,6 +1241,30 @@ def test_rpc_say_and_interrupt_run_on_the_stream_loop(stream_loop: asyncio.Abstr
     assert any(m.get("result") == {"ok": True} for m in msgs)
     assert [name for name, _ in calls] == ["interrupt", "say:hi", "interrupt"]
     assert all(loop is stream_loop for _, loop in calls)
+
+
+def test_rpc_tasks_cancel_takes_the_task_cancel_path_on_the_stream_loop(
+    stream_loop: asyncio.AbstractEventLoop,
+) -> None:
+    """tasks.cancel cancels a timer as the task_cancel tool does, and the page is pushed the cancelled task."""
+    bus = EventBus()
+    timers = TimerScheduler(":memory:", bus)
+    timer, _ = timers.schedule(300, "pasta", call_id="call-1")
+    handler = MagicMock()
+    handler.deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), timers=timers)
+    app = FastAPI()
+    stream = LocalStream(handler, _rpc_robot(), settings_app=app, tasks=TaskView(bus, timers=timers))
+    stream._asyncio_loop = stream_loop  # type: ignore[assignment]
+    stream._init_settings_ui_if_needed()
+
+    with TestClient(app).websocket_connect("/rpc") as ws:
+        ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "tasks.cancel", "params": {"task_id": timer.id}})
+        result = ws.receive_json()["result"]
+        pushed = ws.receive_json()
+
+    assert result["status"] == "cancelled" and result["tool_name"] == "set_timer"
+    assert pushed["method"] == "tasks.changed"
+    assert [(task["id"], task["outcome"]) for task in pushed["params"]["tasks"]] == [("call-1", "cancelled")]
 
 
 def test_rpc_say_without_stream_loop_is_not_running() -> None:

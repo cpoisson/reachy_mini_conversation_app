@@ -42,7 +42,9 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_language, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32
+from reachy_mini_conversation_app.task_view import TaskView
 from reachy_mini_conversation_app.rfid_routes import RfidController, register_rfid_methods
+from reachy_mini_conversation_app.task_routes import register_task_methods
 from reachy_mini_conversation_app.memory_routes import register_memory_methods
 from reachy_mini_conversation_app.profile_store import canonical_profile_name
 from reachy_mini_conversation_app.vision_routes import register_vision_methods
@@ -58,6 +60,7 @@ from reachy_mini_conversation_app.startup_settings import read_startup_settings,
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies, initialize_tools
 from reachy_mini_conversation_app.nfc_daemon_client import NO_BOARD
 from reachy_mini_conversation_app.tool_space_routes import register_tool_space_methods
+from reachy_mini_conversation_app.tools.task_cancel import TaskCancel
 from reachy_mini_conversation_app.personality_routes import (
     build_personality_ops,
     register_personality_methods,
@@ -140,6 +143,7 @@ class LocalStream:
         startup_accessory_personality: Optional[str] = None,
         tool_deps: ToolDependencies | None = None,
         camera_forced_off: bool = False,
+        tasks: TaskView | None = None,
     ):
         """Initialize the stream with a realtime handler and pipelines.
 
@@ -149,6 +153,7 @@ class LocalStream:
         - ``startup_accessory_personality``: the personality the app started as
           because an accessory was already on the reader.
         - ``tool_deps``: live tool dependencies, so vision.* can toggle the camera.
+        - ``tasks``: the tasks the web UI lists, served as tasks.*.
         """
         self._robot = robot
         self._stop_event = asyncio.Event()
@@ -161,6 +166,7 @@ class LocalStream:
         self._instance_path: Optional[str] = instance_path
         self._tool_deps = tool_deps
         self._camera_forced_off = camera_forced_off
+        self._task_view = tasks
         self._settings_initialized = False
         self._asyncio_loop = None
         self._mic_muted = False  # mic starts live; the UI toggles it via the settings API
@@ -887,6 +893,19 @@ class LocalStream:
                 )
             except Exception:
                 logger.exception("Failed to register vision methods; the camera switch will be unavailable")
+
+        if self._task_view is not None:
+
+            async def _cancel_task(task_id: str) -> dict[str, Any]:
+                # The task_cancel tool's path, on the loop that owns the timers and the tool manager.
+                handler = self.handler
+                cancel = TaskCancel()(handler.deps, tool_id=task_id, tool_manager=handler.tool_manager)
+                return await self._run_on_stream_loop(cancel)
+
+            try:
+                register_task_methods(rpc, self._task_view, _cancel_task)
+            except Exception:
+                logger.exception("Failed to register task methods; the Tasks panel will be unavailable")
 
         try:
             self._init_rfid_controller(rpc)

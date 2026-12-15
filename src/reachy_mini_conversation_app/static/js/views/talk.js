@@ -15,6 +15,7 @@ import {
 import { createAccessoryToast } from "../components/accessory-toast.js";
 import { createConversationPanel } from "../components/conversation-panel.js";
 import { createLanguagePicker } from "../components/language-picker.js";
+import { createTasksPanel } from "../components/tasks-panel.js";
 import { ORB_STATES } from "../constants.js";
 import { createOrb, mapActivityToState } from "../orb.js";
 import { consumePendingApply } from "../pending-apply.js";
@@ -77,6 +78,11 @@ export async function mountTalkView({ outlet, signal }) {
     toggle: document.querySelector('[data-component="conversation-toggle"]'),
     signal,
   });
+  const tasksPanel = createTasksPanel({
+    toggle: document.querySelector('[data-component="tasks-toggle"]'),
+    count: document.querySelector('[data-component="tasks-count"]'),
+    signal,
+  });
 
   const stopWatchingPersonality = subscribe("conversation.personality", () => {
     void refreshPersonalityState();
@@ -94,7 +100,8 @@ export async function mountTalkView({ outlet, signal }) {
       caption,
       accessoryToast
     ),
-    conversationPanel.root
+    conversationPanel.root,
+    tasksPanel.root
   );
   outlet.replaceChildren(view);
 
@@ -150,6 +157,7 @@ export async function mountTalkView({ outlet, signal }) {
   function cleanup() {
     subscription?.close();
     conversationPanel.dispose();
+    tasksPanel.dispose();
     orb.dispose();
     if (defaultAction) {
       defaultAction.hidden = true;
