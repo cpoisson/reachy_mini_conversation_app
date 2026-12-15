@@ -116,9 +116,10 @@ def _client(server: ScriptedServer) -> Any:
 
 
 def _configure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Dispatcher on with a 50 ms quiet gap; no instructions, tools specs, greeting or gestures."""
+    """Dispatcher on with a 50 ms quiet gap, in a conversation too; no instructions, tools specs, greeting or gestures."""
     monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", True)
     monkeypatch.setattr(config, "ANNOUNCEMENT_QUIET_GAP_MS", 50)
+    monkeypatch.setattr(config, "ANNOUNCEMENT_CONVERSATION_GAP_MS", 50)
     monkeypatch.setattr(config, "GESTURES_ENABLED", False)
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda **_kwargs: [])
@@ -352,7 +353,7 @@ async def test_user_speaking_before_the_accepted_response_starts_then_cancelling
         "announce.heard",
     ]
     interrupted = next(e for e in events if e.kind == "announce.interrupted")
-    assert (interrupted.payload["reason"], interrupted.payload["counted"]) == ("response_cancelled", True)
+    assert (interrupted.payload["reason"], interrupted.payload["counted"]) == ("cut_before_heard", False)
     server.close()
     await session
 
@@ -361,7 +362,12 @@ async def test_user_speaking_before_the_accepted_response_starts_then_cancelling
 async def test_announcement_audio_holds_heard_until_played_and_a_cut_off_requeues(
     handler: HuggingFaceRealtimeHandler, events: list[Event]
 ) -> None:
-    """With audio deltas, heard waits for the estimated playback end; speech cutting the audio re-queues."""
+    """With audio deltas, heard waits for the estimated playback end; speech cutting the audio re-queues.
+
+    The cut-off comes once the audio has played for longer than the heard threshold, so it counts.
+    """
+    assert handler.dispatcher is not None
+    handler.dispatcher.heard_after_s = 0.2
     server = ScriptedServer()
     session = await _start(handler, server)
     await _timer_done(handler)
@@ -375,7 +381,8 @@ async def test_announcement_audio_holds_heard_until_played_and_a_cut_off_requeue
     server.user_turn_starts()  # the robot's playback is cut off
     await _until(lambda: "announce.interrupted" in _kinds(events))
     interrupted = next(e for e in events if e.kind == "announce.interrupted")
-    assert interrupted.payload["reason"] == "playback_interrupted"
+    assert (interrupted.payload["reason"], interrupted.payload["counted"]) == ("playback_interrupted", True)
+    assert interrupted.payload["played_s"] >= 0.2
     assert any(e.kind == "conv.playback" and e.payload.get("interrupted") for e in events)
 
     server.user_turn_ends()
@@ -541,6 +548,130 @@ async def test_correcting_a_timer_announces_only_the_new_one(app: App) -> None:
     assert _terminal_kinds(trace, "call-1") == ["task.superseded"]
     assert _terminal_kinds(trace, "call-2") == ["task.done"]
     app.timers.close()
+
+
+async def _cut_off_by_the_user(server: ScriptedServer, events: list[Event], *, after_s: float, audio_s: float) -> None:
+    """Wait for the next announcement, push ``audio_s`` of its audio, then have the user go on talking after ``after_s``.
+
+    The server cancels the announcement, the user's turn ends and the robot answers it.
+    """
+    sent = _kinds(events).count("announce.sent")
+    await _until(lambda: _kinds(events).count("announce.sent") > sent)
+    await _until(lambda: server.active is not None and server.active.metadata is not None)
+    if audio_s:
+        _push_audio(server, audio_s)
+    await asyncio.sleep(after_s)
+    interrupted = _kinds(events).count("announce.interrupted")
+    server.user_turn_starts()
+    await _until(lambda: _kinds(events).count("announce.interrupted") > interrupted)
+    server.user_turn_ends("and another thing")
+    server.start_response()
+    server.finish_response()
+
+
+@pytest.mark.asyncio
+async def test_timer_cut_off_before_it_is_heard_again_and_again_is_heard_in_the_end(app: App) -> None:
+    """The robot's pattern: the user goes on 0.1-1 s after each send, before or just after the audio starts.
+
+    None of these counts as an attempt: the timer is never dropped and is heard once the user lets it through.
+    """
+    handler = app.handler()
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "set_timer", "call-1", seconds=1, label="pasta")
+    for after_s, audio_s in [(0.1, 0.0), (0.03, 0.0), (0.5, 0.0), (1.0, 0.0), (0.3, 2.0), (0.8, 2.0)]:
+        await _cut_off_by_the_user(server, app.events, after_s=after_s, audio_s=audio_s)
+    await _play_announcement(server, app.events)
+    server.close()
+    await session
+
+    interrupted = [e.payload for e in app.events if e.kind == "announce.interrupted"]
+    assert [(p["reason"], p["counted"], p["attempt"]) for p in interrupted] == [("cut_before_heard", False, 0)] * 6
+    assert "announce.dropped" not in app.announced() and "announce.cue" not in app.announced()
+    assert app.announced().count("announce.heard") == 1
+    assert {e.priority for e in app.events if e.kind.startswith("announce.")} == {"high"}
+    assert app.timers.recent()[0].state == "announced"
+    assert _terminal_kinds(app.traced(), "call-1") == ["task.done"]
+    app.timers.close()
+
+
+@pytest.mark.asyncio
+async def test_timer_heard_then_cut_off_cues_once_and_is_never_dropped(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cut off after the heard threshold three times: the robot plays the cue once, and the timer is still heard."""
+    monkeypatch.setattr(config, "ANNOUNCEMENT_HEARD_MS", 100)
+    monkeypatch.setattr(hf_mod, "emotions_library", MagicMock())
+    handler = app.handler()
+    assert handler.dispatcher is not None
+    handler.dispatcher.cued_gap_s = 0.1
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    _call_tool(server, "set_timer", "call-1", seconds=1, label="pasta")
+    for _ in range(3):
+        await _cut_off_by_the_user(server, app.events, after_s=0.15, audio_s=2.0)
+    await _play_announcement(server, app.events)
+    server.close()
+    await session
+
+    interrupted = [e.payload for e in app.events if e.kind == "announce.interrupted"]
+    assert [(p["reason"], p["counted"]) for p in interrupted] == [("playback_interrupted", True)] * 3
+    assert app.announced().count("announce.cue") == 1 and "announce.dropped" not in app.announced()
+    await _until(lambda: handler.deps.movement_manager.play_gesture.call_count == 1)
+    move = handler.deps.movement_manager.play_gesture.call_args.args[0]
+    assert move.emotion_name == hf_mod._ANNOUNCEMENT_CUE_MOVE
+    assert app.timers.recent()[0].state == "announced"
+    app.timers.close()
+
+
+@pytest.mark.asyncio
+async def test_normal_result_heard_then_cut_off_is_still_dropped_after_its_retries(
+    handler: HuggingFaceRealtimeHandler, events: list[Event]
+) -> None:
+    """A long-running tool's result, cut off after the heard threshold three times, is dropped without a cue."""
+    assert handler.dispatcher is not None
+    handler.dispatcher.heard_after_s = 0.1
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    await _timer_done(handler)
+    for _ in range(3):
+        await _cut_off_by_the_user(server, events, after_s=0.15, audio_s=2.0)
+    await _until(lambda: "announce.dropped" in _kinds(events))
+    server.close()
+    await session
+
+    dropped = next(e for e in events if e.kind == "announce.dropped")
+    assert dropped.payload["reason"] == "retries_exhausted"
+    assert "announce.cue" not in _kinds(events)
+
+
+@pytest.mark.asyncio
+async def test_quiet_gap_is_longer_after_a_conversation_turn_than_when_idle(
+    monkeypatch: pytest.MonkeyPatch, handler: HuggingFaceRealtimeHandler, events: list[Event]
+) -> None:
+    """A result waits the conversation gap after the robot's reply to the user, and only the quiet gap when idle."""
+    monkeypatch.setattr(config, "ANNOUNCEMENT_CONVERSATION_GAP_MS", 400)
+    handler = HuggingFaceRealtimeHandler(handler.deps, events=handler.events)
+    server = ScriptedServer()
+    session = await _start(handler, server)
+    server.user_turn_starts()
+    server.user_turn_ends()
+    server.start_response()
+    await _timer_done(handler)
+    server.finish_response()
+    await _play_announcement(server, events)
+    reply_done = next(e for e in events if e.kind == "conv.response" and e.payload["state"] == "done")
+    first = next(e for e in events if e.kind == "announce.sent")
+    assert first.ts_mono - reply_done.ts_mono >= 0.4
+
+    assert handler.dispatcher is not None
+    handler.dispatcher.conversation_window_s = 0.0  # as if the conversation ended long ago
+    await _timer_done(handler)
+    await _play_announcement(server, events)
+    queued, second = [e for e in events if e.kind in ("announce.queued", "announce.sent")][-2:]
+    assert second.kind == "announce.sent" and second.ts_mono - queued.ts_mono < 0.3
+    server.close()
+    await session
 
 
 async def _app_restart_with_a_timer_due(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ago_s: float) -> App:

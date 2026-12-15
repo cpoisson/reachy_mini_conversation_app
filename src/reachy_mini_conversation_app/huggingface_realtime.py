@@ -52,6 +52,7 @@ from reachy_mini_conversation_app.prompts import (
 )
 from reachy_mini_conversation_app.gestures import (
     GestureKind,
+    GestureMove,
     GestureLibrary,
     prepare_gesture_session,
     fetch_optimized_model_in_background,
@@ -68,6 +69,7 @@ from reachy_mini_conversation_app.tools.core_tools import (
     _safe_load_obj,
     get_tool_specs,
 )
+from reachy_mini_conversation_app.dance_emotion_moves import emotions_library
 from reachy_mini_conversation_app.conversation_handler import (
     FINISH_SPEAKING_TIMEOUT_S,
     VADStatus,
@@ -124,6 +126,8 @@ _GESTURE_LOAD_MARGIN_S: Final[float] = 0.5
 _GESTURE_LOAD_POLL_S: Final[float] = 0.25
 # A gesture that follows another starts this long after it, so the movement loop has let the first one go.
 _GESTURE_GAP_S: Final[float] = 0.15
+# Played once when the user keeps cutting off a timer announcement, so they see the robot has something to say.
+_ANNOUNCEMENT_CUE_MOVE: Final[str] = "attentive1"
 # Server-measured stage timings the speech-to-speech backend attaches to response.done.
 _TURN_LATENCY_METADATA_KEY: Final[str] = "speech_to_speech.turn_latency"
 
@@ -294,7 +298,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.events,
                 self.inject,
                 can_create=self._can_create_response,
+                cue=self._play_announcement_cue,
                 quiet_gap_s=config.ANNOUNCEMENT_QUIET_GAP_MS / 1000,
+                conversation_gap_s=config.ANNOUNCEMENT_CONVERSATION_GAP_MS / 1000,
+                conversation_window_s=config.ANNOUNCEMENT_CONVERSATION_WINDOW_S,
+                heard_after_s=config.ANNOUNCEMENT_HEARD_MS / 1000,
                 turn_timeout_s=config.ANNOUNCEMENT_TURN_TIMEOUT_S,
             )
             if deps.timers is not None:
@@ -1126,6 +1134,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             _timer_announcement_text(timer, late_s),
             correlation_id=timer.correlation_id,
             task_id=timer.id,
+            priority="high",
             expires_at=self.events.clock() + stale_after_s - late_s if stale_after_s > 0 else None,
             render=lambda: _timer_announcement_text(timer, timers.seconds_past_due(timer)),
         )
@@ -1155,6 +1164,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         outcome = {"outcome": delegation.outcome, "speakable": delegation.speakable, "failure": delegation.failure}
         self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": json.dumps(outcome)}))
+
+    def _play_announcement_cue(self) -> None:
+        """Play a short head move; the recorded moves are loaded off the event loop."""
+
+        def play() -> None:
+            try:
+                move = GestureMove(_ANNOUNCEMENT_CUE_MOVE, emotions_library())
+            except Exception as exc:
+                logger.warning("Announcement cue unavailable: %s", exc)
+                return
+            self.deps.movement_manager.play_gesture(move)
+
+        asyncio.get_running_loop().run_in_executor(None, play)
 
     def _resolve_announce(self, outcome: InjectOutcome) -> None:
         if self._announce_outcome is not None and not self._announce_outcome.done():
@@ -1768,6 +1790,16 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if event.type == "response.output_audio.delta":
                         if event.response_id in self._discarded_response_ids:
                             continue
+                        if event.response_id != self._audio_response_id:
+                            # Played after the audio still queued: a cut-off is measured from here.
+                            self.events.publish(
+                                "conv.audio_started",
+                                "handler",
+                                {
+                                    "response_id": event.response_id,
+                                    "at": max(time.monotonic(), self._reply_audio_ends_at),
+                                },
+                            )
                         self._audio_response_id = event.response_id
                         decoded_pcm_bytes = base64.b64decode(event.delta)
                         decoded_pcm = np.frombuffer(decoded_pcm_bytes, dtype=np.int16).reshape(1, -1)

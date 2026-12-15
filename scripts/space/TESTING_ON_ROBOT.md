@@ -40,8 +40,19 @@ ssh pollen@reachy-mini.local 'sed -i "/^ANNOUNCEMENT_DISPATCHER_ENABLED=/d" ~/.c
 curl -X POST http://reachy-mini.local:8000/api/apps/restart-current-app
 ```
 
-`ANNOUNCEMENT_QUIET_GAP_MS` (default 600), `ANNOUNCEMENT_TURN_TIMEOUT_S` (default 10) and `TIMER_STALE_AFTER_S`
-(default 600) go in the same `.env`.
+These settings go in the same `.env`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `ANNOUNCEMENT_QUIET_GAP_MS` | 600 | Silence before an announcement when nothing but announcements was said in the conversation window. |
+| `ANNOUNCEMENT_CONVERSATION_GAP_MS` | 2000 | Silence before an announcement when you spoke or the robot answered you in the window. Longer: fewer announcements you cut off by going on after a pause, but each one comes later. |
+| `ANNOUNCEMENT_CONVERSATION_WINDOW_S` | 10 | That window, in seconds. |
+| `ANNOUNCEMENT_HEARD_MS` | 1000 | A cut-off announcement uses up one of its retries only if this much of its audio played. Cut sooner, it is sent again without counting. |
+| `ANNOUNCEMENT_TURN_TIMEOUT_S` | 10 | How long a turn the server never answers holds announcements. |
+| `TIMER_STALE_AFTER_S` | 600 | A timer not announced this long after it rang is dropped. |
+
+Timers are never dropped for being cut off (builds from #14 on); other announcements are dropped at their
+third counted cut-off.
 
 With the dispatcher on, timers are kept in `timers.sqlite3` in the settings directory, so they outlive a
 backend restart and an app restart (builds from #8 on).
@@ -66,11 +77,19 @@ Run each step with the dispatcher on, then off. Note what you heard and keep the
 | Step | What you do | Dispatcher on | Dispatcher off (#619) |
 |---|---|---|---|
 | a | "Set a timer for 30 seconds." Then stay silent. | About 30 s later, the robot says the timer is done. | Same. |
-| b | Set a 30 s timer, and start talking just before it ends; keep talking a few seconds. | The robot waits until you stop and it has answered you, then announces the timer after a short pause (about 0.6 s). It does not talk over you. | The announcement can start while you are still talking, or just after your turn, mixed with its reply to you. |
-| c | Set a 30 s timer, then ask a long question at about 20 s ("Tell me the whole story of the Moon landing"), so the timer ends while the robot answers. | The robot finishes its answer, its audio ends, then after a short pause it announces the timer. | The announcement follows the end of the answer's generation, which comes before its audio ends: the announcement plays right after the answer, with no pause. |
-| d | Set a 10 s timer; when the robot starts announcing it, talk over it for a few seconds ("wait, wait, I'm not done"). | The announcement stops (a very short word may not stop it; it then counts as heard); once you are done and it has answered you, the robot says it again (at most two more times). Trace: `announce.interrupted` with `counted: true`, then a new `announce.sent`. | The announcement stops and is not repeated. |
+| b | Set a 30 s timer, and start talking just before it ends; keep talking a few seconds. | The robot waits until you stop and it has answered you, then announces the timer after about 2 s of silence (you spoke in the last 10 s). It does not talk over you. | The announcement can start while you are still talking, or just after your turn, mixed with its reply to you. |
+| c | Set a 30 s timer, then ask a long question at about 20 s ("Tell me the whole story of the Moon landing"), so the timer ends while the robot answers. | The robot finishes its answer, its audio ends, then after about 2 s it announces the timer. | The announcement follows the end of the answer's generation, which comes before its audio ends: the announcement plays right after the answer, with no pause. |
+| d | Set a 10 s timer; when the robot starts announcing it, talk over it for a few seconds ("wait, wait, I'm not done"). | The announcement stops (a very short word may not stop it; it then counts as heard); once you are done and it has answered you, the robot says it again. Trace: `announce.interrupted` with `counted: true` if more than 1 s of it played, else `reason: "cut_before_heard"`, `counted: false`; then a new `announce.sent`. | The announcement stops and is not repeated. |
 | e | Set a 60 s timer, then say "cancel the timer" before it ends. | Nothing is announced. Trace: `task.cancelled` with `reason: "user"`, no `announce.sent` for it. | Nothing is announced. |
 | f | "Set a pasta timer for 2 minutes." Then: "Make it 1 minute instead." Wait 2 minutes. | One announcement, about 1 minute after the correction; nothing at 2 minutes. Trace: `task.superseded` for the first timer with `by` the second's id, `task.done` only for the second. | Usually two timers: the robot announces at 1 and at 2 minutes. |
+| g | Lively conversation. Set a 30 s timer, then keep a conversation going through the ring and for about a minute after it: ask short questions and answer the robot right back, pausing no more than a second or so. Then stop talking. | The timer is never lost. Trace: announcements you cut off before about 1 s of them played are `announce.interrupted` with `reason: "cut_before_heard"`, `counted: false`; after two counted cut-offs (more than 1 s heard) the robot makes one short head move (`announce.cue`) and waits for about 4 s of silence. Once you stop, `announce.heard`. No `announce.dropped` with `reason: "retries_exhausted"` for the timer. | The timer is announced right after a reply, often over you, and lost once cut off. |
+
+To read the announcements of a run on the Mac (`played_s` is how much of the announcement played before
+the cut-off):
+
+```bash
+jq -c 'select(.kind | startswith("announce.")) | [.ts.mono, .kind, .payload.reason, .payload.counted, .payload.played_s]' events-on-1.jsonl
+```
 
 ## UC1: timers and restarts
 
@@ -82,8 +101,8 @@ Run each step with the dispatcher on, then off. Note what you heard and keep the
 Ask "what timers are running?" at any point: `task_status` lists the app's timers with the time left.
 
 In the trace, an announcement goes through `announce.queued`, `announce.sent`, then `announce.heard`, or
-`announce.interrupted` and back to `sent`, or `announce.dropped`. With the dispatcher off there are no
-`announce.*` events, only `task.*` and `conv.*`.
+`announce.interrupted` and back to `sent`, or `announce.dropped`; `announce.cue` marks the head move. With the
+dispatcher off there are no `announce.*` events, only `task.*` and `conv.*`.
 
 ## Delegate: questions answered by a decision backend
 

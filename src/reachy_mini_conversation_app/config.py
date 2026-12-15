@@ -178,6 +178,12 @@ def _env_gestures_level() -> str:
 
 
 DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS = 600
+# Used instead of the quiet gap while the user spoke or the robot answered within the conversation window.
+# Longer: fewer announcements cut off by a user who goes on after a pause, but each comes later.
+DEFAULT_ANNOUNCEMENT_CONVERSATION_GAP_MS = 2000
+DEFAULT_ANNOUNCEMENT_CONVERSATION_WINDOW_S = 10.0
+# A cut-off announcement spends a retry only if this much of its audio played; before that it is sent again freely.
+DEFAULT_ANNOUNCEMENT_HEARD_MS = 1000
 # Shorter lets an announcement through sooner when the server never answers a turn, but on a slow model
 # it can go out while the user's reply is still being generated (refused, or spoken before that reply).
 DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S = 10.0
@@ -411,6 +417,13 @@ class Config:
     GESTURES_LEVEL = _env_gestures_level()
     ANNOUNCEMENT_DISPATCHER_ENABLED = _env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=False)
     ANNOUNCEMENT_QUIET_GAP_MS = _env_non_negative("ANNOUNCEMENT_QUIET_GAP_MS", DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS)
+    ANNOUNCEMENT_CONVERSATION_GAP_MS = _env_non_negative(
+        "ANNOUNCEMENT_CONVERSATION_GAP_MS", DEFAULT_ANNOUNCEMENT_CONVERSATION_GAP_MS
+    )
+    ANNOUNCEMENT_CONVERSATION_WINDOW_S = _env_non_negative(
+        "ANNOUNCEMENT_CONVERSATION_WINDOW_S", DEFAULT_ANNOUNCEMENT_CONVERSATION_WINDOW_S
+    )
+    ANNOUNCEMENT_HEARD_MS = _env_non_negative("ANNOUNCEMENT_HEARD_MS", DEFAULT_ANNOUNCEMENT_HEARD_MS)
     ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative("ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S)
     TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
@@ -547,6 +560,13 @@ def refresh_runtime_config_from_env() -> None:
     config.ANNOUNCEMENT_QUIET_GAP_MS = _env_non_negative(
         "ANNOUNCEMENT_QUIET_GAP_MS", DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS
     )
+    config.ANNOUNCEMENT_CONVERSATION_GAP_MS = _env_non_negative(
+        "ANNOUNCEMENT_CONVERSATION_GAP_MS", DEFAULT_ANNOUNCEMENT_CONVERSATION_GAP_MS
+    )
+    config.ANNOUNCEMENT_CONVERSATION_WINDOW_S = _env_non_negative(
+        "ANNOUNCEMENT_CONVERSATION_WINDOW_S", DEFAULT_ANNOUNCEMENT_CONVERSATION_WINDOW_S
+    )
+    config.ANNOUNCEMENT_HEARD_MS = _env_non_negative("ANNOUNCEMENT_HEARD_MS", DEFAULT_ANNOUNCEMENT_HEARD_MS)
     config.ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative(
         "ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S
     )
