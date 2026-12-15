@@ -87,7 +87,8 @@ def _is_loopback_host(host: str) -> bool:
     return host in _LOCAL_HTTP_HOSTS or (ip is not None and ip.is_loopback)
 
 
-def _is_local_network_host(host: str) -> bool:
+def is_local_network_host(host: str) -> bool:
+    """Whether ``host`` is loopback, a ``.local`` name, or a private or link-local address."""
     ip = _host_ip(host)
     return (
         _is_loopback_host(host) or host.endswith(".local") or (ip is not None and (ip.is_private or ip.is_link_local))
@@ -105,7 +106,7 @@ def validate_http_mcp_url(url: str) -> str:
         raise ValueError("An MCP URL cannot hold a user name or password. Give the server a token instead.")
 
     host = (parsed.hostname or "").lower()
-    if parsed.scheme == "http" and not _is_local_network_host(host):
+    if parsed.scheme == "http" and not is_local_network_host(host):
         raise ValueError(
             "Remote MCP servers must use HTTPS. Plain HTTP is only allowed for loopback, private "
             "or link-local addresses and .local names."

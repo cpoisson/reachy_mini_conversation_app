@@ -185,6 +185,12 @@ DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S = 10.0
 # up to this long after its due time; later it is dropped as stale. Also bounds how long an announcement can wait.
 # 0 means never stale.
 DEFAULT_TIMER_STALE_AFTER_S = 600.0
+# A delegated request is worth answering for this long after it was asked: sent to the backend as its deadline,
+# and an answer not spoken by then is dropped. 0 means never stale.
+DEFAULT_DELEGATE_STALE_AFTER_S = 300.0
+# Before the backend has a delegated request, how long posting it may take in all (attempts and waits); past it the
+# request fails as unreachable, so the user hears about it soon after the lead-in.
+DEFAULT_DELEGATE_CONNECT_BUDGET_S = 5.0
 
 
 def _env_non_negative(name: str, default: float) -> float:
@@ -408,6 +414,10 @@ class Config:
     ANNOUNCEMENT_TURN_TIMEOUT_S = _env_non_negative("ANNOUNCEMENT_TURN_TIMEOUT_S", DEFAULT_ANNOUNCEMENT_TURN_TIMEOUT_S)
     TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
+    DECISION_BACKEND_URL = os.getenv("DECISION_BACKEND_URL") or None
+    DECISION_BACKEND_TOKEN = os.getenv("DECISION_BACKEND_TOKEN") or None
+    DELEGATE_STALE_AFTER_S = _env_non_negative("DELEGATE_STALE_AFTER_S", DEFAULT_DELEGATE_STALE_AFTER_S)
+    DELEGATE_CONNECT_BUDGET_S = _env_non_negative("DELEGATE_CONNECT_BUDGET_S", DEFAULT_DELEGATE_CONNECT_BUDGET_S)
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
 
     logger.debug(
@@ -508,6 +518,11 @@ class Config:
 config = Config()
 
 
+def delegation_enabled() -> bool:
+    """Whether the delegate tool is offered: a decision backend is configured and the dispatcher announces."""
+    return bool(config.DECISION_BACKEND_URL) and config.ANNOUNCEMENT_DISPATCHER_ENABLED
+
+
 def refresh_runtime_config_from_env() -> None:
     """Refresh mutable runtime config fields from the current environment."""
     _warn_on_obsolete_backend_env()
@@ -537,6 +552,12 @@ def refresh_runtime_config_from_env() -> None:
     )
     config.TIMER_STALE_AFTER_S = _env_non_negative("TIMER_STALE_AFTER_S", DEFAULT_TIMER_STALE_AFTER_S)
     config.EVENT_TRACE_PATH = os.getenv("EVENT_TRACE_PATH") or None
+    config.DECISION_BACKEND_URL = os.getenv("DECISION_BACKEND_URL") or None
+    config.DECISION_BACKEND_TOKEN = os.getenv("DECISION_BACKEND_TOKEN") or None
+    config.DELEGATE_STALE_AFTER_S = _env_non_negative("DELEGATE_STALE_AFTER_S", DEFAULT_DELEGATE_STALE_AFTER_S)
+    config.DELEGATE_CONNECT_BUDGET_S = _env_non_negative(
+        "DELEGATE_CONNECT_BUDGET_S", DEFAULT_DELEGATE_CONNECT_BUDGET_S
+    )
 
 
 # Files the app writes into its instance directory, migrated once when the
