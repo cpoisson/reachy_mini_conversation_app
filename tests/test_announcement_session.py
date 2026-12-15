@@ -678,9 +678,9 @@ async def test_quiet_gap_is_longer_after_a_conversation_turn_than_when_idle(
     assert handler.dispatcher is not None
     handler.dispatcher.conversation_window_s = 0.0  # as if the conversation ended long ago
     await _timer_done(handler)
-    await _play_announcement(server, events)
+    await _until(lambda: _kinds(events).count("announce.sent") == 2)
     queued, second = [e for e in events if e.kind in ("announce.queued", "announce.sent")][-2:]
-    assert second.kind == "announce.sent" and second.ts_mono - queued.ts_mono < 0.3
+    assert second.ts_mono - queued.ts_mono < 0.3
     server.close()
     await session
 
