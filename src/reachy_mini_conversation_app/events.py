@@ -1,7 +1,7 @@
 """In-process event bus for the tool-call lifecycle and conversation state.
 
 Events are typed records published by the handler, the background tool manager and the
-announcement dispatcher. Subscribers run on the bus loop; other threads publish through it.
+announcer. Subscribers run on the bus loop; other threads publish through it.
 When ``EVENT_TRACE_PATH`` is set, every event is appended to that file as one JSON line.
 Events are stamped when published, so an event published from another thread can be delivered,
 and written, after a later-stamped one: sort a trace by ``ts.mono`` before replaying it.

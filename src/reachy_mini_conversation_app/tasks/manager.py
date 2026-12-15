@@ -18,10 +18,10 @@ from dataclasses import dataclass
 from collections.abc import Callable
 
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.timers import Timer, TimerScheduler
-from reachy_mini_conversation_app.delegation import SOURCE as DELEGATE_SOURCE
-from reachy_mini_conversation_app.delegation import Delegation, AnswerStatus, DelegationClient
-from reachy_mini_conversation_app.task_backends import Rule, TasksConfig, TaskApiBackend
+from reachy_mini_conversation_app.tasks.backends.config import Rule, TasksConfig, TaskApiBackend
+from reachy_mini_conversation_app.tasks.backends.timers import Timer, TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.task_api import SOURCE as DELEGATE_SOURCE
+from reachy_mini_conversation_app.tasks.backends.task_api import Delegation, AnswerStatus, DelegationClient
 
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ class TimerRequest:
 
 @dataclass(frozen=True)
 class DelegatedRequest:
-    """A self-contained request to delegate; ``kind`` is the Talker's hint, one of ``task_backends.KINDS``."""
+    """A self-contained request to delegate; ``kind`` is the Talker's hint, one of ``config.KINDS``."""
 
     text: str
     language: str

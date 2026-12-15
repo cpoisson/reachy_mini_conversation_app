@@ -15,7 +15,6 @@ from dataclasses import field, dataclass
 
 from reachy_mini import ReachyMini
 from reachy_mini_conversation_app.config import config, delegation_enabled, list_tool_module_names
-from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, ANSWER_TASK_TOOL_NAME
 from reachy_mini_conversation_app.mcp_client import McpClientError, McpToolTimeoutError, McpToolInvocationError
 from reachy_mini_conversation_app.tool_spaces import (
     build_remote_client,
@@ -23,10 +22,11 @@ from reachy_mini_conversation_app.tool_spaces import (
     explain_zerogpu_failure,
     read_installed_tool_spaces,
 )
-from reachy_mini_conversation_app.task_manager import TaskManager
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
+from reachy_mini_conversation_app.tasks.manager import TaskManager
 from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names, read_profile_tool_override
 from reachy_mini_conversation_app.tools.tool_constants import SystemTool
+from reachy_mini_conversation_app.tasks.backends.task_api import DELEGATE_TOOL_NAME, ANSWER_TASK_TOOL_NAME
 
 
 if TYPE_CHECKING:
@@ -71,7 +71,7 @@ class ToolDependencies:
     pending_nfc_write: "dict[str, str] | None" = None  # {"code", "personality"} waiting for a blank tag
     recently_written_codes: "set[str]" = field(default_factory=set)  # written but not yet welcomed
     # Creates the tasks set_timer and delegate start, on the app's timer scheduler or a task backend; kept across
-    # backend restarts. Its backends are set only with the announcement dispatcher on.
+    # backend restarts. Its backends are set only with the announcer on.
     tasks: TaskManager | None = None
 
 

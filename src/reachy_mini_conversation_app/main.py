@@ -1,6 +1,7 @@
 """Entrypoint for the Reachy Mini conversation app."""
 
 from __future__ import annotations
+import os
 import sys
 import time
 import asyncio
@@ -23,11 +24,11 @@ from reachy_mini_conversation_app.utils import (
 )
 from reachy_mini_conversation_app.config import resolve_instance_path
 from reachy_mini_conversation_app.events import EventBus, JsonlTrace
-from reachy_mini_conversation_app.timers import TimerScheduler
-from reachy_mini_conversation_app.task_view import TaskView
-from reachy_mini_conversation_app.delegation import DelegationClient
-from reachy_mini_conversation_app.task_manager import DECISIONS_FILENAME, TaskManager
-from reachy_mini_conversation_app.task_backends import TasksConfig, TasksConfigError, load_tasks_config
+from reachy_mini_conversation_app.tasks.view import TaskView
+from reachy_mini_conversation_app.tasks.manager import DECISIONS_FILENAME, TaskManager
+from reachy_mini_conversation_app.tasks.backends.config import TasksConfig, TasksConfigError, load_tasks_config
+from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.task_api import DelegationClient
 
 
 if TYPE_CHECKING:
@@ -212,7 +213,9 @@ def run(
     delegation: DelegationClient | None = None
     tasks_config: TasksConfig | None = None
     decisions_path: Path | None = None
-    if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
+    if os.getenv("ANNOUNCEMENT_DISPATCHER_ENABLED") is not None and os.getenv("ANNOUNCER_ENABLED") is None:
+        logger.warning("ANNOUNCEMENT_DISPATCHER_ENABLED is deprecated: rename it ANNOUNCER_ENABLED")
+    if config.ANNOUNCER_ENABLED:
         timers_path = Path(instance_path) / "timers.sqlite3" if instance_path is not None else ":memory:"
         try:
             timers = TimerScheduler(timers_path, events)
@@ -246,7 +249,7 @@ def run(
                 )
             # Read once: changing tasks.toml, the URL or the token takes an app restart.
             logger.info("Task backends: %s; decision journal: %s", ", ".join(backends), decisions_path)
-    # Without the dispatcher it has no backend: set_timer and long tools run on the background tool manager.
+    # Without the announcer it has no backend: set_timer and long tools run on the background tool manager.
     config.TASK_BACKENDS_LOADED = delegation is not None
     tasks = TaskManager(
         timers=timers, delegation=delegation, config=tasks_config, decisions_path=decisions_path, bus=events

@@ -2,7 +2,7 @@
 
 Timers are stored in SQLite and fired on the app's event loop. Their events carry the ``set_timer`` call id
 as correlation: ``task.scheduled``, then one of ``task.done``, ``task.cancelled`` or ``task.superseded``.
-On ``task.done`` the handler queues the announcement; the dispatcher's ``announce.heard`` (announced) or a
+On ``task.done`` the handler queues the announcement; the announcer's ``announce.heard`` (announced) or a
 final ``announce.dropped`` (dropped) closes the timer. A timer that rang while no handler could announce
 it stays ``fired`` and is announced by the next handler (see :meth:`TimerScheduler.unannounced`).
 

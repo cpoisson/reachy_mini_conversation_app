@@ -2000,17 +2000,17 @@ async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(mo
     assert "instructions" not in session
 
 
-def _dispatcher_handler(monkeypatch: Any) -> HuggingFaceRealtimeHandler:
-    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", True)
+def _announcer_handler(monkeypatch: Any) -> HuggingFaceRealtimeHandler:
+    monkeypatch.setattr(config, "ANNOUNCER_ENABLED", True)
     handler = _plain_handler()
     handler.connection = _FakeConnection()
     return handler
 
 
 @pytest.mark.asyncio
-async def test_long_running_result_goes_to_the_dispatcher_when_enabled(monkeypatch: Any) -> None:
-    """With the dispatcher on, a finished long tool is queued for the next silence instead of spoken now."""
-    handler = _dispatcher_handler(monkeypatch)
+async def test_long_running_result_goes_to_the_announcer_when_enabled(monkeypatch: Any) -> None:
+    """With the announcer on, a finished long tool is queued for the next silence instead of spoken now."""
+    handler = _announcer_handler(monkeypatch)
     note = ToolNotification(
         id="c1",
         tool_name="set_timer",
@@ -2022,17 +2022,17 @@ async def test_long_running_result_goes_to_the_dispatcher_when_enabled(monkeypat
 
     await handler._handle_tool_result(note)
 
-    assert handler.dispatcher is not None
-    [item] = handler.dispatcher.pending
+    assert handler.announcer is not None
+    [item] = handler.announcer.pending
     assert item.correlation_id == "c1" and '"label": "pasta"' in item.text
     handler.connection.conversation.item.create.assert_not_awaited()
     assert handler._pending_responses.empty()
 
 
 @pytest.mark.asyncio
-async def test_cancelled_long_running_tool_is_not_announced_by_the_dispatcher(monkeypatch: Any) -> None:
-    """A cancelled timer reaches the dispatcher already closed, so nothing is queued."""
-    handler = _dispatcher_handler(monkeypatch)
+async def test_cancelled_long_running_tool_is_not_announced_by_the_announcer(monkeypatch: Any) -> None:
+    """A cancelled timer reaches the announcer already closed, so nothing is queued."""
+    handler = _announcer_handler(monkeypatch)
     handler.events.publish("task.cancelled", "tool_manager", {"task_id": "t1"}, correlation_id="c1")
     note = ToolNotification(
         id="c1",
@@ -2045,7 +2045,7 @@ async def test_cancelled_long_running_tool_is_not_announced_by_the_dispatcher(mo
 
     await handler._handle_tool_result(note)
 
-    assert handler.dispatcher is not None and handler.dispatcher.pending == []
+    assert handler.announcer is not None and handler.announcer.pending == []
 
 
 @pytest.mark.asyncio
@@ -2096,7 +2096,7 @@ async def test_inject_speak_declines_while_a_response_request_is_queued() -> Non
 
 @pytest.mark.asyncio
 async def test_inject_without_a_session_raises() -> None:
-    """The dispatcher keeps its item when there is no session to inject into."""
+    """The announcer keeps its item when there is no session to inject into."""
     with pytest.raises(RuntimeError):
         await _plain_handler().inject("hello")
 
@@ -2179,7 +2179,7 @@ async def test_interrupted_playback_is_published() -> None:
     assert seen[-1].payload["interrupted"] is True
 
 
-def test_flag_off_builds_no_dispatcher(monkeypatch: Any) -> None:
+def test_flag_off_builds_no_announcer(monkeypatch: Any) -> None:
     """Without the flag the handler keeps #619's announcement path."""
-    monkeypatch.setattr(config, "ANNOUNCEMENT_DISPATCHER_ENABLED", False)
-    assert _plain_handler().dispatcher is None
+    monkeypatch.setattr(config, "ANNOUNCER_ENABLED", False)
+    assert _plain_handler().announcer is None

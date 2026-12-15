@@ -1,4 +1,4 @@
-"""The task backends delegated requests run on, as ``tasks.toml`` declares them, and the OpenAI-compatible call.
+"""The task backends delegated requests run on, as ``tasks.toml`` declares them.
 
 ``tasks.toml`` sits in the app's settings directory and is read at startup. Each ``[[backends]]`` entry has a
 ``name`` and a ``type``: ``local`` (a fixed reply, answered in-process), ``openai`` (an OpenAI-compatible chat
@@ -8,14 +8,11 @@ completions endpoint asked for a short spoken answer) or ``task-api`` (a remote 
 """
 
 import os
-import re
 import logging
 import tomllib
 from typing import Any, Literal
 from pathlib import Path
 from dataclasses import dataclass
-
-import httpx
 
 from reachy_mini_conversation_app.config import config
 
@@ -25,7 +22,6 @@ logger = logging.getLogger(__name__)
 KINDS = ("question", "research", "coding", "other")
 DEFAULT_OPENAI_TIMEOUT_S = 30.0
 ENV_BACKEND = "task-api"  # name of the backend made from TASK_API_URL
-_UNDETERMINED_LANGUAGE = "und"
 # The keys each table may hold: anything else is a typo, refused rather than ignored.
 _TOP_KEYS = {"backends", "rules", "default"}
 _BACKEND_KEYS = {
@@ -35,28 +31,10 @@ _BACKEND_KEYS = {
 }
 _RULE_KEYS = {"backend", "profile", "kind", "keywords", "repo"}
 _DEFAULT_KEYS = {"backend", "profile", "repo"}
-_MAX_TOKENS = 300
-MAX_SENTENCES = 3
-_SENTENCE_END = re.compile(r"(?<=[.!?…。！？])\s+")
-
-ANSWER_PROMPT = (
-    "You are the reasoning backend of a voice assistant. Your answer is read aloud by a speech synthesizer. "
-    "Answer the task {language}. Use at most three short, plain sentences. No markdown, no lists, no headings, "
-    "no links, no code, no emojis. If you cannot answer, say so in one sentence."
-)
 
 
 class TasksConfigError(ValueError):
     """``tasks.toml`` cannot be used as written."""
-
-
-class ChatError(Exception):
-    """A chat completions endpoint refused the request or answered without text."""
-
-    def __init__(self, message: str, *, rejected: bool) -> None:
-        """Describe the failure; ``rejected`` when asking again cannot help."""
-        super().__init__(message)
-        self.rejected = rejected
 
 
 @dataclass(frozen=True)
@@ -250,63 +228,3 @@ def _token(table: dict[str, Any], where: str) -> str | None:
     if not token:
         logger.warning("%s: %s is not set; requests go unauthenticated", where, variable)
     return token or None
-
-
-async def chat_completion(
-    backend: OpenAIBackend,
-    system: str,
-    user: str,
-    *,
-    max_tokens: int = _MAX_TOKENS,
-    transport: httpx.AsyncBaseTransport | None = None,
-) -> str:
-    """Return the text of one chat completion; raises ``httpx.HTTPError`` or :class:`ChatError`."""
-    headers = {"Authorization": f"Bearer {backend.token}"} if backend.token else {}
-    body = {
-        "model": backend.model,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "max_tokens": max_tokens,
-        "temperature": 0,
-    }
-    timeout = httpx.Timeout(backend.timeout_s, connect=min(2.0, backend.timeout_s))
-    async with httpx.AsyncClient(headers=headers, timeout=timeout, transport=transport) as client:
-        response = await client.post(f"{backend.url}/chat/completions", json=body)
-    if response.status_code != 200:
-        rejected = response.status_code < 500 and response.status_code != 429
-        raise ChatError(f"chat completions answered {response.status_code}: {response.text[:200]}", rejected=rejected)
-    try:
-        content = response.json()["choices"][0]["message"]["content"]
-    except (ValueError, LookupError, TypeError) as exc:
-        raise ChatError(f"unreadable chat completion: {exc}", rejected=False) from exc
-    if not isinstance(content, str) or not content.strip():
-        raise ChatError("empty chat completion", rejected=False)
-    return content
-
-
-def answer_prompt(language: str) -> str:
-    """Return the system prompt asking for a short spoken answer in ``language`` (BCP-47)."""
-    if language == _UNDETERMINED_LANGUAGE:
-        return ANSWER_PROMPT.format(language="in the language it is written in")
-    return ANSWER_PROMPT.format(language=f"in the language with BCP-47 code '{language}'")
-
-
-def to_speakable(text: str) -> str:
-    """Strip what a speech synthesizer should not read, in case the model ignores the prompt.
-
-    Removes reasoning blocks (also unclosed, when max_tokens cut them), code, links and markdown markers
-    (line-leading headings, quotes and bullets, paired emphasis), keeps at most three sentences and drops a
-    trailing fragment cut by max_tokens.
-    """
-    t = re.sub(r"<think>.*?(</think>|$)", " ", text, flags=re.S)
-    t = re.sub(r"```.*?(```|$)", " ", t, flags=re.S)
-    t = re.sub(r"`([^`\n]*)`", r"\1", t)
-    t = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", t)
-    t = re.sub(r"https?://\S+", "", t)
-    t = re.sub(r"^[ \t]*(#{1,6}|>|[-*+•]|\d+[.)])[ \t]+", "", t, flags=re.M)
-    t = re.sub(r"(\*\*|__)(\S(?:.*?\S)?)\1", r"\2", t)
-    t = re.sub(r"(?<![\w*])\*(\S(?:[^*]*?\S)?)\*(?![\w*])", r"\1", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    sentences = _SENTENCE_END.split(t)
-    if len(sentences) > 1 and not re.search(r"[.!?…。！？][\"')»”]*$", sentences[-1]):
-        sentences = sentences[:-1]  # fragment cut by max_tokens
-    return " ".join(sentences[:MAX_SENTENCES])

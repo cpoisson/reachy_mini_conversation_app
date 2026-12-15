@@ -43,8 +43,6 @@ from reachy_mini_conversation_app.config import (
     get_hf_connection_selection,
 )
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.timers import SOURCE as TIMERS_SOURCE
-from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer, TimerScheduler
 from reachy_mini_conversation_app.prompts import (
     get_session_voice,
     get_session_language,
@@ -58,10 +56,8 @@ from reachy_mini_conversation_app.gestures import (
     prepare_gesture_session,
     fetch_optimized_model_in_background,
 )
+from reachy_mini_conversation_app.announcer import Announcer, InjectMode, InjectOutcome
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
-from reachy_mini_conversation_app.delegation import SOURCE as DELEGATE_SOURCE
-from reachy_mini_conversation_app.delegation import Delegation, DelegationClient
-from reachy_mini_conversation_app.dispatcher import InjectMode, InjectOutcome, AnnouncementDispatcher
 from reachy_mini_conversation_app.audio.local_vad import SileroVAD
 from reachy_mini_conversation_app.tools.core_tools import (
     ACCESSORY_PERSONALITY_TOOL_NAME,
@@ -77,6 +73,10 @@ from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
 )
 from reachy_mini_conversation_app.tools.tool_constants import ToolState, SystemTool
+from reachy_mini_conversation_app.tasks.backends.timers import SOURCE as TIMERS_SOURCE
+from reachy_mini_conversation_app.tasks.backends.timers import TIMER_TOOL_NAME, Timer, TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.task_api import SOURCE as DELEGATE_SOURCE
+from reachy_mini_conversation_app.tasks.backends.task_api import Delegation, DelegationClient
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     ToolCallRoutine,
     ToolNotification,
@@ -299,15 +299,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # Background tool manager
         self.tool_manager = BackgroundToolManager()
 
-        # Tool-call lifecycle and conversation state, for the announcement dispatcher and traces.
+        # Tool-call lifecycle and conversation state, for the announcer and traces.
         self.events = events or EventBus()
         self.tool_manager.set_event_bus(self.events)
         # Off: a finished long-running tool is announced as soon as the current response is done.
-        self.dispatcher: AnnouncementDispatcher | None = None
+        self.announcer: Announcer | None = None
         self._unsubscribe_timers: Callable[[], None] | None = None
         self._unsubscribe_delegation: Callable[[], None] | None = None
-        if config.ANNOUNCEMENT_DISPATCHER_ENABLED:
-            self.dispatcher = AnnouncementDispatcher(
+        if config.ANNOUNCER_ENABLED:
+            self.announcer = Announcer(
                 self.events,
                 self.inject,
                 can_create=self._can_create_response,
@@ -1159,11 +1159,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     def _announce_timer(self, timer: Timer) -> None:
         """Queue a timer's announcement; past ``TIMER_STALE_AFTER_S`` after its due time it is dropped as stale."""
         timers = self._timers
-        if self.dispatcher is None or timers is None:
+        if self.announcer is None or timers is None:
             return
         late_s = timers.seconds_past_due(timer)
         stale_after_s = config.TIMER_STALE_AFTER_S
-        self.dispatcher.enqueue(
+        self.announcer.enqueue(
             _timer_announcement_text(timer, late_s),
             correlation_id=timer.correlation_id,
             task_id=timer.id,
@@ -1190,7 +1190,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Ask the user what the service asks about a running request, high priority, while it waits for that answer."""
         delegations = self._delegation
         request_id = delegation.question_id
-        if self.dispatcher is None or delegations is None or delegation.question is None or request_id is None:
+        if self.announcer is None or delegations is None or delegation.question is None or request_id is None:
             return
         timeout_s = timeout_s or config.DELEGATE_STALE_AFTER_S
 
@@ -1198,7 +1198,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             current = delegations.get(delegation.task_id)
             return current is not None and current.state == "running" and current.question_id == request_id
 
-        self.dispatcher.enqueue(
+        self.announcer.enqueue(
             _question_announcement_text(delegation, delegation.question),
             correlation_id=delegation.task_id,
             # Its own id: the question's announcement does not close the request.
@@ -1211,10 +1211,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     def _announce_delegation(self, delegation: Delegation) -> None:
         """Queue what came of a delegated request, under its call id, until it goes stale."""
         delegations = self._delegation
-        if self.dispatcher is None or delegations is None:
+        if self.announcer is None or delegations is None:
             return
         remaining = delegations.seconds_until_stale(delegation)
-        self.dispatcher.enqueue(
+        self.announcer.enqueue(
             _delegation_announcement_text(delegation, time.time() - delegation.created_at),
             correlation_id=delegation.task_id,
             task_id=delegation.task_id,
@@ -1294,7 +1294,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self.events.publish("conv.playback", "handler", payload)
 
     async def _playback_watch_loop(self) -> None:
-        """Republish the playback estimate when it moves, so a trace holds what the dispatcher decided on."""
+        """Republish the playback estimate when it moves, so a trace holds what the announcer decided on."""
         while True:
             until = self._playback_end_estimate()
             if abs(until - self._published_playback_until) > _PLAYBACK_PUBLISH_STEP_S:
@@ -1489,7 +1489,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             tool_result_for_model = tool_result
 
         if (
-            self.dispatcher is not None
+            self.announcer is not None
             and completed_tool.tool_name == SystemTool.TASK_STATUS.value
             and isinstance(tool_result, dict)
         ):
@@ -1497,7 +1497,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             # repeat it.
             for task in [tool_result, *tool_result.get("finished", [])]:
                 if isinstance(task, dict) and isinstance(task.get("tool_id"), str) and task.get("status") != "running":
-                    self.dispatcher.heard_in_conversation(task["tool_id"], by="task_status")
+                    self.announcer.heard_in_conversation(task["tool_id"], by="task_status")
 
         # Connection may have closed while tool was running
         if not self.connection:
@@ -1510,13 +1510,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         try:
             if completed_tool.is_long_running and completed_tool.status != ToolState.RUNNING:
-                if self.dispatcher is None:
+                if self.announcer is None:
                     await self._announce_long_running_result(completed_tool.tool_name, tool_result_for_model)
                     return
                 await self.output_queue.put(
                     AdditionalOutputs({"role": "assistant", "content": json.dumps(tool_result_for_model)})
                 )
-                self.dispatcher.enqueue(
+                self.announcer.enqueue(
                     _long_running_result_text(completed_tool.tool_name, tool_result_for_model),
                     correlation_id=completed_tool.id,
                 )
@@ -1696,7 +1696,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 pass
 
             response_sender_task: asyncio.Task[None] | None = None
-            dispatcher_task: asyncio.Task[None] | None = None
+            announcer_task: asyncio.Task[None] | None = None
             playback_watch_task: asyncio.Task[None] | None = None
             try:
                 self.events.bind_loop(asyncio.get_running_loop())
@@ -1707,9 +1707,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 # Start the response sender worker
                 response_sender_task = asyncio.create_task(self._response_sender_loop(), name="response-sender")
-                if self.dispatcher is not None:
-                    dispatcher_task = asyncio.create_task(self.dispatcher.run(), name="announcement-dispatcher")
-                if self.dispatcher is not None or config.EVENT_TRACE_PATH:
+                if self.announcer is not None:
+                    announcer_task = asyncio.create_task(self.announcer.run(), name="announcer")
+                if self.announcer is not None or config.EVENT_TRACE_PATH:
                     playback_watch_task = asyncio.create_task(self._playback_watch_loop(), name="playback-watch")
                 await self._send_startup_greeting_prompt()
 
@@ -1886,18 +1886,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         timers = self._timers
                         transcript = (event.transcript or "").casefold()
                         if (
-                            self.dispatcher is not None
+                            self.announcer is not None
                             and timers is not None
                             and event.response_id not in self._announcement_response_ids
                             and _RANG_WORD.search(transcript)
                         ):
-                            for announcement in self.dispatcher.pending:
+                            for announcement in self.announcer.pending:
                                 timer = timers.get(announcement.task_id or "") if announcement.cut_unheard else None
                                 if timer is not None and (
                                     _TIMER_WORD.search(transcript)
                                     or (timer.label and timer.label.casefold() in transcript)
                                 ):
-                                    self.dispatcher.heard_in_conversation(timer.id, by="transcript")
+                                    self.announcer.heard_in_conversation(timer.id, by="transcript")
 
                     # Handle audio delta
                     if event.type == "response.output_audio.delta":
@@ -2076,14 +2076,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.events.publish("conv.session", "handler", closed)
                 self._active_response_id = None
                 self._audio_response_id = None
-                for task in (dispatcher_task, playback_watch_task):
+                for task in (announcer_task, playback_watch_task):
                     if task is not None:
                         task.cancel()
                         try:
                             await task
                         except asyncio.CancelledError:
                             pass
-                if self.dispatcher is not None:
+                if self.announcer is not None:
                     # A create queued for the closed session would otherwise fire in the next one, and its
                     # response, never finished, would hold the next session's first create for 30 s.
                     while not self._pending_responses.empty():
@@ -2191,8 +2191,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._response_done_event.set()
 
         # The bus outlives this handler: stop reacting to it first. Unheard timers and results go to the next one.
-        if self.dispatcher is not None:
-            self.dispatcher.close(reason)
+        if self.announcer is not None:
+            self.announcer.close(reason)
         if self._unsubscribe_timers is not None:
             self._unsubscribe_timers()
             self._unsubscribe_timers = None

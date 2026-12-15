@@ -4,10 +4,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.timers import TimerScheduler
-from reachy_mini_conversation_app.task_manager import TaskManager
+from reachy_mini_conversation_app.tasks.manager import TaskManager
 from reachy_mini_conversation_app.tools.set_timer import SetTimer
 from reachy_mini_conversation_app.tools.core_tools import CURRENT_TOOL_CALL, ToolCall, ToolDependencies
+from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
 
 
 def _deps() -> ToolDependencies:

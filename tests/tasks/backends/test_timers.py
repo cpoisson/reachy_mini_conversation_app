@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.timers import TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
 
 
 class Clock:

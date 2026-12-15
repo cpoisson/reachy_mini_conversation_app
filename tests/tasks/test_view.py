@@ -7,12 +7,12 @@ from collections.abc import Callable
 
 import pytest
 
-from tests.fake_decision_backend import FakeDecisionBackend
+from tests.fake_task_api import FakeTaskApi
 from reachy_mini_conversation_app.events import EventBus
-from reachy_mini_conversation_app.timers import TimerScheduler
-from reachy_mini_conversation_app.task_view import MAX_DONE, TaskView
-from reachy_mini_conversation_app.delegation import DelegationClient
-from reachy_mini_conversation_app.task_manager import TaskManager
+from reachy_mini_conversation_app.tasks.view import MAX_DONE, TaskView
+from reachy_mini_conversation_app.tasks.manager import TaskManager
+from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.task_api import DelegationClient
 
 
 class Clock:
@@ -131,7 +131,7 @@ def test_announcement_cut_unheard_then_settled_by_a_reply_is_heard_with_its_item
     ]
 
 
-def test_timer_with_the_dispatcher_off_is_a_long_running_tool_that_ends_done(bus: EventBus, clock: Clock) -> None:
+def test_timer_with_the_announcer_off_is_a_long_running_tool_that_ends_done(bus: EventBus, clock: Clock) -> None:
     """The baseline set_timer: due time from its arguments, then Done, as no announcement follows."""
     view = TaskView(bus, clock=clock)
     _call(bus, "call-1", "set_timer", {"seconds": 60, "label": "tea"}, long_running=True)
@@ -185,14 +185,14 @@ async def _until(condition: Callable[[], bool], timeout: float = 3.0) -> None:
         await asyncio.sleep(0.01)
 
 
-def _client(path: Path | str, bus: EventBus, backend: FakeDecisionBackend) -> DelegationClient:
+def _client(path: Path | str, bus: EventBus, backend: FakeTaskApi) -> DelegationClient:
     return DelegationClient(path, bus, backend.backends(), transport=backend.transport, retry_delays_s=(0.0,))
 
 
 @pytest.mark.asyncio
 async def test_delegated_request_is_routed_reports_progress_then_its_answer_is_dropped_stale(tmp_path: Path) -> None:
     """Routed to its backend, then with the service's, the last progress message, the answer, Dropped · stale."""
-    backend = FakeDecisionBackend()
+    backend = FakeTaskApi()
     bus = EventBus()
     bus.bind_loop(asyncio.get_running_loop())
     client = _client(tmp_path / "timers.sqlite3", bus, backend)
@@ -268,7 +268,7 @@ async def test_an_app_restart_lists_the_tasks_the_stores_still_hold(tmp_path: Pa
     _announce(bus, "call-1", "heard")
     clock.advance(60)
     timers.fire_due()
-    backend = FakeDecisionBackend()
+    backend = FakeTaskApi()
     client = _client(path, bus, backend)
     client.submit("call-4", "Capital of Australia?", "en", backend="task-api")
     await _until(lambda: "call-4" in backend.tasks)

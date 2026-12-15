@@ -16,11 +16,15 @@ The branch starts from Pollen's `feat/background-tasks`, by Fabien Danieau:
   result is announced later, and `task_status`, `task_cancel` and `set_timer` come with it.
 
 This branch builds on those PRs rather than beside them: a delegated task is a `long_running`
-tool. The prototype adds an in-process event bus for the tool-call lifecycle and a dispatcher
-that decides when a background result may be spoken (user silent, no active response, playback
-finished). Without its feature flag, the app behaves as in #619.
+tool. The prototype adds an in-process event bus for the tool-call lifecycle, an announcer that
+decides when a background result may be spoken (user silent, no active response, playback
+finished), and a task manager that runs each task on a task backend: the app's timer scheduler, a
+fixed reply, an OpenAI-compatible endpoint, or an agent gateway speaking the task API. Without its
+feature flag (`ANNOUNCER_ENABLED`), the app behaves as in #619.
 
 The branch is rebased or merged forward when Pollen's branches move.
+`scripts/check_fork_only_changes.py` checks that a branch based on `talker-reasoner` changes, in files that
+come from Pollen, only lines this fork added (`git blame` against the fork base).
 
 ## Running it
 

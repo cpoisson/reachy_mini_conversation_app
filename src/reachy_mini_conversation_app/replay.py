@@ -6,7 +6,7 @@ every announcement it sends is scored against the conversation state the trace d
 
 The replay is open loop: the trace never reacts to a simulated announcement, except that an
 announcement is cut off when the user starts speaking, as the handler does. Each announcement is
-given a synthetic response and playback so that the dispatcher, which waits for them, can go on.
+given a synthetic response and playback so that the announcer, which waits for them, can go on.
 """
 
 import json
@@ -20,16 +20,22 @@ from dataclasses import field, dataclass
 from collections.abc import Callable
 
 from reachy_mini_conversation_app.events import PRIORITY_RANK, Event, EventBus, Priority
-from reachy_mini_conversation_app.dispatcher import InjectMode, InjectOutcome, AnnouncementDispatcher
+from reachy_mini_conversation_app.announcer import Announcer, InjectMode, InjectOutcome
 
 
-PolicyName = Literal["immediate", "baseline", "dispatcher", "dispatcher-no-revalidation"]
-POLICY_NAMES: tuple[PolicyName, ...] = ("immediate", "baseline", "dispatcher", "dispatcher-no-revalidation")
+PolicyName = Literal["immediate", "baseline", "announcer", "announcer-no-revalidation"]
+POLICY_NAMES: tuple[PolicyName, ...] = ("immediate", "baseline", "announcer", "announcer-no-revalidation")
+# The names a policy is asked for by, former names included.
+POLICIES_BY_NAME: dict[str, PolicyName] = {
+    **{name: name for name in POLICY_NAMES},
+    "dispatcher": "announcer",
+    "dispatcher-no-revalidation": "announcer-no-revalidation",
+}
 DEFAULT_QUIET_GAP_S = 0.6
 DEFAULT_ANNOUNCE_S = 3.0  # how long a simulated announcement keeps the robot busy
 DEFAULT_TICK_S = 0.05
 DEFAULT_DRAIN_S = 15.0  # simulated time kept running after the last event, so late sends still happen
-_DISPATCHER_KINDS = {"conv.user_speaking", "conv.turn", "conv.response", "conv.playback", "tool.accepted"}
+_ANNOUNCER_KINDS = {"conv.user_speaking", "conv.turn", "conv.response", "conv.playback", "tool.accepted"}
 _CLOSING_KINDS = {"task.cancelled", "task.superseded"}
 
 
@@ -211,22 +217,20 @@ class BaselinePolicy(Policy):
             self.replay.start(self._waiting.popleft())
 
 
-class DispatcherPolicy(Policy):
-    """The real :class:`AnnouncementDispatcher`, fed the trace's events through a bus on the simulated clock."""
+class AnnouncerPolicy(Policy):
+    """The real :class:`Announcer`, fed the trace's events through a bus on the simulated clock."""
 
     def __init__(self, replay: "Replay", *, revalidate: bool) -> None:
-        """Without ``revalidate`` the dispatcher never hears of cancels or expiry, so it sends stale items."""
+        """Without ``revalidate`` the announcer never hears of cancels or expiry, so it sends stale items."""
         super().__init__(replay)
         self._revalidate = revalidate
         self._bus = EventBus(clock=replay.clock)
-        self._dispatcher = AnnouncementDispatcher(
-            self._bus, self._inject, quiet_gap_s=replay.quiet_gap_s, can_create=lambda: True
-        )
+        self._announcer = Announcer(self._bus, self._inject, quiet_gap_s=replay.quiet_gap_s, can_create=lambda: True)
         self._items: dict[str, Item] = {}
 
     def on_event(self, event: Event) -> None:
-        """Pass the dispatcher the events it subscribes to."""
-        if event.kind in _DISPATCHER_KINDS or (self._revalidate and event.kind in _CLOSING_KINDS):
+        """Pass the announcer the events it subscribes to."""
+        if event.kind in _ANNOUNCER_KINDS or (self._revalidate and event.kind in _CLOSING_KINDS):
             self._bus.publish(
                 event.kind,
                 event.source,
@@ -238,7 +242,7 @@ class DispatcherPolicy(Policy):
 
     def on_task_done(self, item: Item) -> None:
         """Queue the item."""
-        announcement = self._dispatcher.enqueue(
+        announcement = self._announcer.enqueue(
             "background task finished",
             correlation_id=item.call_id,
             task_id=item.task_id,
@@ -247,8 +251,8 @@ class DispatcherPolicy(Policy):
         self._items[announcement.id] = item
 
     async def step(self) -> None:
-        """Let the dispatcher decide."""
-        await self._dispatcher.pump()
+        """Let the announcer decide."""
+        await self._announcer.pump()
 
     async def _inject(self, text: str, mode: InjectMode, item_id: str) -> InjectOutcome:
         return InjectOutcome("created", response_id=self.replay.start(self._items[item_id], announce_item_id=item_id))
@@ -303,7 +307,7 @@ class Replay:
             return ImmediatePolicy(self)
         if name == "baseline":
             return BaselinePolicy(self)
-        return DispatcherPolicy(self, revalidate=name == "dispatcher")
+        return AnnouncerPolicy(self, revalidate=name == "announcer")
 
     @staticmethod
     def _closures(events: list[Event]) -> dict[str, float]:

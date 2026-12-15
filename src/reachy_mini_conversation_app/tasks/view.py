@@ -14,16 +14,16 @@ from dataclasses import field, asdict, dataclass
 from collections.abc import Callable
 
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.timers import SOURCE as TIMERS_SOURCE
-from reachy_mini_conversation_app.timers import TIMER_TOOL_NAME, Timer
-from reachy_mini_conversation_app.delegation import SOURCE as DELEGATE_SOURCE
-from reachy_mini_conversation_app.delegation import DELEGATE_TOOL_NAME, Delegation
-from reachy_mini_conversation_app.task_manager import TaskManager
+from reachy_mini_conversation_app.tasks.manager import TaskManager
+from reachy_mini_conversation_app.tasks.backends.timers import SOURCE as TIMERS_SOURCE
+from reachy_mini_conversation_app.tasks.backends.timers import TIMER_TOOL_NAME, Timer
+from reachy_mini_conversation_app.tasks.backends.task_api import SOURCE as DELEGATE_SOURCE
+from reachy_mini_conversation_app.tasks.backends.task_api import DELEGATE_TOOL_NAME, Delegation
 
 
 TaskKind = Literal["timer", "delegate", "tool"]
 TaskState = Literal["running", "sent", "routed"]
-# "done": finished with no announcement to follow (dispatcher off), or one a store does not say was heard.
+# "done": finished with no announcement to follow (announcer off), or one a store does not say was heard.
 Outcome = Literal["queued", "announcing", "cut_off", "heard", "dropped", "cancelled", "failed", "done"]
 
 MAX_DONE = 20
@@ -196,7 +196,7 @@ class TaskView:
 
     def _finish(self, task: Task, event: Event) -> None:
         payload = event.payload
-        # The scheduler and the delegation client hand their results to the dispatcher.
+        # The scheduler and the delegation client hand their results to the announcer.
         announced = event.source in (TIMERS_SOURCE, DELEGATE_SOURCE)
         if event.kind == "task.done":
             task.outcome = "queued" if announced else "done"

@@ -2,9 +2,9 @@ import logging
 from typing import Any
 
 from reachy_mini_conversation_app.prompts import get_session_language
-from reachy_mini_conversation_app.task_manager import DelegatedRequest
-from reachy_mini_conversation_app.task_backends import KINDS
+from reachy_mini_conversation_app.tasks.manager import DelegatedRequest
 from reachy_mini_conversation_app.tools.core_tools import CURRENT_TOOL_CALL, Tool, ToolDependencies
+from reachy_mini_conversation_app.tasks.backends.config import KINDS
 
 
 logger = logging.getLogger(__name__)

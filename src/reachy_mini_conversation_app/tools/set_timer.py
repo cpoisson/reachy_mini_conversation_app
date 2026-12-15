@@ -2,7 +2,7 @@ import asyncio
 import logging
 from typing import Any
 
-from reachy_mini_conversation_app.task_manager import TimerRequest
+from reachy_mini_conversation_app.tasks.manager import TimerRequest
 from reachy_mini_conversation_app.tools.core_tools import CURRENT_TOOL_CALL, Tool, ToolSpec, ToolDependencies
 
 
@@ -45,7 +45,7 @@ class SetTimer(Tool):
     long_running = True
 
     def spec(self, deps: ToolDependencies | None = None) -> ToolSpec:
-        """Offer ``replaces`` only when the app's scheduler keeps timers (announcement dispatcher on)."""
+        """Offer ``replaces`` only when the app's scheduler keeps timers (announcer on)."""
         spec = super().spec(deps)
         if deps is not None and deps.tasks is not None and deps.tasks.timers is not None:
             spec["description"] += _REPLACES_HINT

@@ -12,17 +12,23 @@ from collections.abc import Callable
 import httpx
 import pytest
 
-from tests.fake_decision_backend import FakeDecisionBackend
-import reachy_mini_conversation_app.delegation as delegation_mod
+from tests.fake_task_api import FakeTaskApi
+import reachy_mini_conversation_app.tasks.backends.task_api as delegation_mod
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.timers import TimerScheduler
-from reachy_mini_conversation_app.task_view import TaskView
-from reachy_mini_conversation_app.delegation import DelegationClient
-from reachy_mini_conversation_app.task_manager import TaskManager, TimerRequest, DelegatedRequest
-from reachy_mini_conversation_app.task_backends import Rule, TasksConfig, LocalBackend, OpenAIBackend, TaskApiBackend
+from reachy_mini_conversation_app.tasks.view import TaskView
+from reachy_mini_conversation_app.tasks.manager import TaskManager, TimerRequest, DelegatedRequest
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.answer_task import AnswerTask
 from reachy_mini_conversation_app.tools.task_status import TaskStatus
+from reachy_mini_conversation_app.tasks.backends.config import (
+    Rule,
+    TasksConfig,
+    LocalBackend,
+    OpenAIBackend,
+    TaskApiBackend,
+)
+from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
+from reachy_mini_conversation_app.tasks.backends.task_api import DelegationClient
 
 
 TERMINAL = {"task.done", "task.failed", "task.cancelled", "task.superseded"}
@@ -51,7 +57,7 @@ class Run:
     def __init__(
         self,
         path: Path | str,
-        backend: FakeDecisionBackend,
+        backend: FakeTaskApi,
         chat: FakeChat,
         clock: Callable[[], float] = time.time,
         decisions_path: Path | None = None,
@@ -106,9 +112,9 @@ class Run:
 
 
 @pytest.fixture
-def backend() -> FakeDecisionBackend:
+def backend() -> FakeTaskApi:
     """Provide a task-API service knowing no task."""
-    return FakeDecisionBackend()
+    return FakeTaskApi()
 
 
 @pytest.fixture
@@ -125,7 +131,7 @@ async def _until(condition: Callable[[], bool], timeout: float = 3.0) -> None:
 
 
 @pytest.mark.asyncio
-async def test_openai_target_answers_with_a_speakable_reply(backend: FakeDecisionBackend, chat: FakeChat) -> None:
+async def test_openai_target_answers_with_a_speakable_reply(backend: FakeTaskApi, chat: FakeChat) -> None:
     """A question goes to the chat endpoint with the spoken-answer prompt; markdown and a cut fragment go."""
     run = Run(":memory:", backend, chat)
     chat.content = "**Lima** is the capital. [Source](https://example.org)"
@@ -161,7 +167,7 @@ async def test_openai_target_answers_with_a_speakable_reply(backend: FakeDecisio
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "failure"), [(401, "rejected"), (503, "error")])
 async def test_openai_target_failure_is_categorised(
-    backend: FakeDecisionBackend, chat: FakeChat, status: int, failure: str
+    backend: FakeTaskApi, chat: FakeChat, status: int, failure: str
 ) -> None:
     """A refused request cannot be retried; a server error is a plain failure. Either ends as task.failed."""
     run = Run(":memory:", backend, chat)
@@ -174,7 +180,7 @@ async def test_openai_target_failure_is_categorised(
 
 
 @pytest.mark.asyncio
-async def test_local_target_answers_its_reply_at_once(backend: FakeDecisionBackend, chat: FakeChat) -> None:
+async def test_local_target_answers_its_reply_at_once(backend: FakeTaskApi, chat: FakeChat) -> None:
     """A keyword rule to a local target: done with its fixed reply, nothing sent anywhere."""
     run = Run(":memory:", backend, chat)
     run.submit("call-1", "Set a timer through the assistant")
@@ -186,7 +192,7 @@ async def test_local_target_answers_its_reply_at_once(backend: FakeDecisionBacke
 
 @pytest.mark.asyncio
 async def test_task_api_gets_the_rules_profile_repo_and_kind_and_a_correction_follows_it(
-    backend: FakeDecisionBackend, chat: FakeChat
+    backend: FakeTaskApi, chat: FakeChat
 ) -> None:
     """The coding rule's profile and repo, and the Talker's kind, are posted; a correction goes to the same backend."""
     run = Run(":memory:", backend, chat)
@@ -205,7 +211,7 @@ async def test_task_api_gets_the_rules_profile_repo_and_kind_and_a_correction_fo
 
 
 @pytest.mark.asyncio
-async def test_milestones_are_kept_and_published_never_announced(backend: FakeDecisionBackend, chat: FakeChat) -> None:
+async def test_milestones_are_kept_and_published_never_announced(backend: FakeTaskApi, chat: FakeChat) -> None:
     """Milestones update the task (last three) and publish task.progress {milestone}; task_status shows them."""
     run = Run(":memory:", backend, chat)
     run.submit("call-1", "Research the best e-bikes")
@@ -236,7 +242,7 @@ async def test_milestones_are_kept_and_published_never_announced(backend: FakeDe
 
 @pytest.mark.asyncio
 async def test_long_task_outlives_the_deadline_and_its_answer_stales_from_its_arrival(
-    backend: FakeDecisionBackend, chat: FakeChat, monkeypatch: pytest.MonkeyPatch
+    backend: FakeTaskApi, chat: FakeChat, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Routed long: no watchdog; once done, the answer is worth announcing for stale_after_s from then."""
     monkeypatch.setattr(delegation_mod, "_WATCHDOG_MARGIN_S", 0.0)
@@ -261,7 +267,7 @@ async def test_long_task_outlives_the_deadline_and_its_answer_stales_from_its_ar
 
 @pytest.mark.asyncio
 async def test_question_is_published_answered_with_answer_task_then_cleared(
-    backend: FakeDecisionBackend, chat: FakeChat
+    backend: FakeTaskApi, chat: FakeChat
 ) -> None:
     """input_required stores the question; answer_task without a task id posts /input to the only one waiting."""
     run = Run(":memory:", backend, chat)
@@ -289,7 +295,7 @@ async def test_question_is_published_answered_with_answer_task_then_cleared(
 
 @pytest.mark.asyncio
 async def test_answer_task_needs_a_task_id_with_several_questions_and_handles_an_answered_one(
-    backend: FakeDecisionBackend, chat: FakeChat
+    backend: FakeTaskApi, chat: FakeChat
 ) -> None:
     """Two questions waiting: the tool lists them. Answered elsewhere (409) or unknown (404): cleared, said so."""
     run = Run(":memory:", backend, chat)
@@ -314,7 +320,7 @@ async def test_answer_task_needs_a_task_id_with_several_questions_and_handles_an
 
 @pytest.mark.asyncio
 async def test_restart_adopts_the_tasks_the_service_still_runs(
-    tmp_path: Path, backend: FakeDecisionBackend, chat: FakeChat
+    tmp_path: Path, backend: FakeTaskApi, chat: FakeChat
 ) -> None:
     """A store that lost a running task (GET /tasks?state=running lists it): the next run follows it to its end.
 
@@ -351,7 +357,7 @@ async def test_restart_adopts_the_tasks_the_service_still_runs(
 
 @pytest.mark.asyncio
 async def test_version_1_store_is_migrated_and_its_running_request_goes_to_the_only_task_api_backend(
-    tmp_path: Path, backend: FakeDecisionBackend, chat: FakeChat
+    tmp_path: Path, backend: FakeTaskApi, chat: FakeChat
 ) -> None:
     """Upgrade with a request running and a timer pending in the same file, the migration cut after one column.
 
@@ -401,7 +407,7 @@ async def test_version_1_store_is_migrated_and_its_running_request_goes_to_the_o
 
 @pytest.mark.asyncio
 async def test_long_task_keeps_resuming_through_an_outage_longer_than_the_retry_budget(
-    backend: FakeDecisionBackend, chat: FakeChat
+    backend: FakeTaskApi, chat: FakeChat
 ) -> None:
     """Routed long, its service down past the retry delays: retried every long_retry_s, then followed to its end."""
     run = Run(":memory:", backend, chat)
@@ -423,7 +429,7 @@ async def test_long_task_keeps_resuming_through_an_outage_longer_than_the_retry_
 
 @pytest.mark.asyncio
 async def test_choice_takes_the_first_matching_rule_else_the_default_and_is_journaled(
-    tmp_path: Path, backend: FakeDecisionBackend, chat: FakeChat
+    tmp_path: Path, backend: FakeTaskApi, chat: FakeChat
 ) -> None:
     """The Talker's kind, then keywords on whole words in any case, else default.
 

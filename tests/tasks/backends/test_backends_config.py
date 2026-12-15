@@ -7,17 +7,17 @@ from pathlib import Path
 import pytest
 
 import reachy_mini_conversation_app.config as config_mod
-from reachy_mini_conversation_app.task_backends import (
+from reachy_mini_conversation_app.tasks.backends.config import (
     Rule,
     TasksConfig,
     LocalBackend,
     OpenAIBackend,
     TaskApiBackend,
     TasksConfigError,
-    to_speakable,
     load_tasks_config,
     parse_tasks_config,
 )
+from reachy_mini_conversation_app.tasks.backends.openai import to_speakable
 
 
 EXAMPLE = """

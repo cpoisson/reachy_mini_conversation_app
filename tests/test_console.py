@@ -18,12 +18,11 @@ from reachy_mini.io.jsonrpc import JsonRpcError
 import reachy_mini_conversation_app.console as console_mod
 from reachy_mini_conversation_app.config import HF_AVAILABLE_VOICES, config
 from reachy_mini_conversation_app.events import EventBus
-from reachy_mini_conversation_app.timers import TimerScheduler
 from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
-from reachy_mini_conversation_app.task_view import TaskView
+from reachy_mini_conversation_app.tasks.view import TaskView
 from reachy_mini_conversation_app.rfid_routes import RfidController
-from reachy_mini_conversation_app.task_manager import TaskManager
+from reachy_mini_conversation_app.tasks.manager import TaskManager
 from reachy_mini_conversation_app.profile_voices import read_profile_voice_override
 from reachy_mini_conversation_app.settings_store import read_settings
 from reachy_mini_conversation_app.startup_settings import (
@@ -36,6 +35,7 @@ from reachy_mini_conversation_app.personality_routes import (
     build_personality_ops,
 )
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
 
 
 @pytest.fixture(autouse=True)

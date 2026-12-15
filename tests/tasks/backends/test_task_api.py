@@ -1,4 +1,4 @@
-"""The decision backend client against an in-memory backend speaking HTTP API v0."""
+"""The delegation client against an in-memory service speaking the task API."""
 
 import time
 import asyncio
@@ -9,10 +9,10 @@ from collections.abc import Callable, AsyncIterator
 import pytest
 import pytest_asyncio
 
-from tests.fake_decision_backend import FakeDecisionBackend
-import reachy_mini_conversation_app.delegation as delegation_mod
+from tests.fake_task_api import FakeTaskApi
+import reachy_mini_conversation_app.tasks.backends.task_api as delegation_mod
 from reachy_mini_conversation_app.events import Event, EventBus
-from reachy_mini_conversation_app.delegation import DelegationClient
+from reachy_mini_conversation_app.tasks.backends.task_api import DelegationClient
 
 
 TERMINAL = {"task.done", "task.failed", "task.cancelled", "task.superseded"}
@@ -21,7 +21,7 @@ TERMINAL = {"task.done", "task.failed", "task.cancelled", "task.superseded"}
 class Run:
     """One app run: a bus recording its events and a client on the shared store."""
 
-    def __init__(self, path: Path, backend: FakeDecisionBackend, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, path: Path, backend: FakeTaskApi, clock: Callable[[], float] = time.time) -> None:
         """Open the client on ``path`` with no wait between retries; ``clock`` sets when requests are asked."""
         self.bus = EventBus()
         self.events: list[Event] = []
@@ -46,13 +46,13 @@ class Run:
 
 
 @pytest.fixture
-def backend() -> FakeDecisionBackend:
+def backend() -> FakeTaskApi:
     """Provide a backend knowing no task."""
-    return FakeDecisionBackend()
+    return FakeTaskApi()
 
 
 @pytest_asyncio.fixture
-async def run(tmp_path: Path, backend: FakeDecisionBackend) -> AsyncIterator[Run]:
+async def run(tmp_path: Path, backend: FakeTaskApi) -> AsyncIterator[Run]:
     """Provide a started run, closed after the test."""
     current = Run(tmp_path / "timers.sqlite3", backend)
     current.client.start()
@@ -68,7 +68,7 @@ async def _until(condition: Callable[[], bool], timeout: float = 3.0) -> None:
 
 
 @pytest.mark.asyncio
-async def test_result_is_published_once_with_the_request_as_posted(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_result_is_published_once_with_the_request_as_posted(run: Run, backend: FakeTaskApi) -> None:
     """POST carries the call id, language, recent turns and origin; routed then done map to the bus, once."""
     run.client.note_turn("user", "Quelle est la capitale de l'Australie ?")
     run.client.note_turn("assistant", "Je regarde.")
@@ -115,7 +115,7 @@ async def test_result_is_published_once_with_the_request_as_posted(run: Run, bac
 
 
 @pytest.mark.asyncio
-async def test_failure_keeps_the_backends_spoken_note(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_failure_keeps_the_backends_spoken_note(run: Run, backend: FakeTaskApi) -> None:
     """A failed event becomes task.failed with its error and speakable."""
     run.client.submit("call-1", "Book a table", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks)
@@ -127,7 +127,7 @@ async def test_failure_keeps_the_backends_spoken_note(run: Run, backend: FakeDec
 
 
 @pytest.mark.asyncio
-async def test_unreachable_backend_fails_within_the_connect_budget(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_unreachable_backend_fails_within_the_connect_budget(run: Run, backend: FakeTaskApi) -> None:
     """Connections refused before the request is posted: a few attempts, then task.failed within the 1 s budget."""
     backend.down = True
     started = time.monotonic()
@@ -141,7 +141,7 @@ async def test_unreachable_backend_fails_within_the_connect_budget(run: Run, bac
 
 
 @pytest.mark.asyncio
-async def test_once_posted_the_longer_retry_budget_applies(tmp_path: Path, backend: FakeDecisionBackend) -> None:
+async def test_once_posted_the_longer_retry_budget_applies(tmp_path: Path, backend: FakeTaskApi) -> None:
     """The backend goes down after taking the request, for longer than the connect budget: the stream is resumed."""
     current = Run(tmp_path / "timers.sqlite3", backend)
     current.client = DelegationClient(
@@ -166,7 +166,7 @@ async def test_once_posted_the_longer_retry_budget_applies(tmp_path: Path, backe
 
 
 @pytest.mark.asyncio
-async def test_bad_token_fails_at_once(tmp_path: Path, backend: FakeDecisionBackend) -> None:
+async def test_bad_token_fails_at_once(tmp_path: Path, backend: FakeTaskApi) -> None:
     """A 401 is not retried: the request fails with the status in its error."""
     current = Run(tmp_path / "timers.sqlite3", backend)
     backend.token = "other"
@@ -179,7 +179,7 @@ async def test_bad_token_fails_at_once(tmp_path: Path, backend: FakeDecisionBack
 
 
 @pytest.mark.asyncio
-async def test_dropped_stream_resumes_from_the_last_event(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_dropped_stream_resumes_from_the_last_event(run: Run, backend: FakeTaskApi) -> None:
     """After a drop the stream is reopened with Last-Event-ID; nothing is published twice."""
     run.client.submit("call-1", "Summarise the news", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks)
@@ -195,7 +195,7 @@ async def test_dropped_stream_resumes_from_the_last_event(run: Run, backend: Fak
 
 
 @pytest.mark.asyncio
-async def test_backend_restart_keeping_the_task_is_resumed(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_backend_restart_keeping_the_task_is_resumed(run: Run, backend: FakeTaskApi) -> None:
     """The backend goes away mid-request and comes back with its store: the client re-attaches and gets the result."""
     run.client.submit("call-1", "Summarise the news", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks)
@@ -213,7 +213,7 @@ async def test_backend_restart_keeping_the_task_is_resumed(run: Run, backend: Fa
 
 
 @pytest.mark.asyncio
-async def test_backend_that_forgot_the_task_fails_it_with_a_note(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_backend_that_forgot_the_task_fails_it_with_a_note(run: Run, backend: FakeTaskApi) -> None:
     """A backend restarted without its store answers 404: task.failed saying it no longer knows the request."""
     run.client.submit("call-1", "Summarise the news", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks)
@@ -226,7 +226,7 @@ async def test_backend_that_forgot_the_task_fails_it_with_a_note(run: Run, backe
 
 
 @pytest.mark.asyncio
-async def test_replacing_a_request_supersedes_and_cancels_the_old_one(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_replacing_a_request_supersedes_and_cancels_the_old_one(run: Run, backend: FakeTaskApi) -> None:
     """replaces: the old request ends task.superseded (by the new one); the posted request names it, no DELETE."""
     run.client.submit("call-1", "Weather in Paris", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks)
@@ -244,7 +244,7 @@ async def test_replacing_a_request_supersedes_and_cancels_the_old_one(run: Run, 
 
 
 @pytest.mark.asyncio
-async def test_cancel_closes_at_once_and_deletes_in_the_background(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_cancel_closes_at_once_and_deletes_in_the_background(run: Run, backend: FakeTaskApi) -> None:
     """Cancelling closes the request at once (task.cancelled, client), then sends DELETE in the background."""
     run.client.submit("call-1", "Plan my week", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks and backend.stream_requests != [])
@@ -255,7 +255,7 @@ async def test_cancel_closes_at_once_and_deletes_in_the_background(run: Run, bac
 
 
 @pytest.mark.asyncio
-async def test_answer_arriving_after_a_cancel_is_ignored(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_answer_arriving_after_a_cancel_is_ignored(run: Run, backend: FakeTaskApi) -> None:
     """A done already on its way when the user cancels is not published: one terminal event, the cancel."""
     run.client.submit("call-1", "Plan my week", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks and backend.stream_requests != [])
@@ -267,7 +267,7 @@ async def test_answer_arriving_after_a_cancel_is_ignored(run: Run, backend: Fake
 
 
 @pytest.mark.asyncio
-async def test_cancelling_an_answer_not_spoken_yet_withdraws_it(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_cancelling_an_answer_not_spoken_yet_withdraws_it(run: Run, backend: FakeTaskApi) -> None:
     """The answer arrived but is still waiting to be spoken: cancel publishes task.withdrawn, no second terminal."""
     run.client.submit("call-1", "Plan my week", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks)
@@ -280,9 +280,7 @@ async def test_cancelling_an_answer_not_spoken_yet_withdraws_it(run: Run, backen
 
 
 @pytest.mark.asyncio
-async def test_cancel_with_the_backend_unreachable_closes_the_request_here(
-    run: Run, backend: FakeDecisionBackend
-) -> None:
+async def test_cancel_with_the_backend_unreachable_closes_the_request_here(run: Run, backend: FakeTaskApi) -> None:
     """DELETE cannot be sent: the request is still closed, with task.cancelled, and never fails afterwards."""
     run.client.submit("call-1", "Plan my week", "en", backend="task-api")
     await _until(lambda: "call-1" in backend.tasks and backend.stream_requests != [])
@@ -294,7 +292,7 @@ async def test_cancel_with_the_backend_unreachable_closes_the_request_here(
 
 
 @pytest.mark.asyncio
-async def test_app_restart_reattaches_to_a_running_request(tmp_path: Path, backend: FakeDecisionBackend) -> None:
+async def test_app_restart_reattaches_to_a_running_request(tmp_path: Path, backend: FakeTaskApi) -> None:
     """A request running when the app stops is followed again by the next run, from its last event."""
     path = tmp_path / "timers.sqlite3"
     first = Run(path, backend)
@@ -317,7 +315,7 @@ async def test_app_restart_reattaches_to_a_running_request(tmp_path: Path, backe
 
 @pytest.mark.asyncio
 async def test_result_not_announced_before_a_restart_is_announced_by_the_next_run(
-    tmp_path: Path, backend: FakeDecisionBackend
+    tmp_path: Path, backend: FakeTaskApi
 ) -> None:
     """A finished request stays to announce until announce.heard; a restart drop keeps it, heard closes it."""
     path = tmp_path / "timers.sqlite3"
@@ -336,14 +334,14 @@ async def test_result_not_announced_before_a_restart_is_announced_by_the_next_ru
     second.client.close()
 
 
-async def _submitted(run: Run, backend: FakeDecisionBackend, task_id: str = "call-1") -> None:
+async def _submitted(run: Run, backend: FakeTaskApi, task_id: str = "call-1") -> None:
     run.client.submit(task_id, "Summarise the news", "en", backend="task-api")
     await _until(lambda: task_id in backend.tasks and backend.stream_requests != [])
 
 
 @pytest.mark.asyncio
 async def test_parser_reads_comments_multiline_data_crlf_and_fields_without_a_space(
-    run: Run, backend: FakeDecisionBackend
+    run: Run, backend: FakeTaskApi
 ) -> None:
     """Keepalive comments are skipped, multi-line data joined, CRLF and 'data:' without a space understood."""
     await _submitted(run, backend)
@@ -364,7 +362,7 @@ async def test_parser_reads_comments_multiline_data_crlf_and_fields_without_a_sp
 
 
 @pytest.mark.asyncio
-async def test_server_errors_are_retried(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_server_errors_are_retried(run: Run, backend: FakeTaskApi) -> None:
     """A 503 on POST and a 502 on the stream are retried, not taken as a refusal."""
     backend.answer_next = [503]
     await _submitted(run, backend)
@@ -377,7 +375,7 @@ async def test_server_errors_are_retried(run: Run, backend: FakeDecisionBackend)
 
 
 @pytest.mark.asyncio
-async def test_stream_closed_without_a_terminal_event_is_resumed(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_stream_closed_without_a_terminal_event_is_resumed(run: Run, backend: FakeTaskApi) -> None:
     """A stream that ends cleanly before the result is reopened from the last event."""
     await _submitted(run, backend)
     backend.emit("call-1", "routed", backend="stub", target="echo", reason="test")
@@ -391,7 +389,7 @@ async def test_stream_closed_without_a_terminal_event_is_resumed(run: Run, backe
 
 
 @pytest.mark.asyncio
-async def test_event_id_that_is_not_an_ascii_number_is_ignored(run: Run, backend: FakeDecisionBackend) -> None:
+async def test_event_id_that_is_not_an_ascii_number_is_ignored(run: Run, backend: FakeTaskApi) -> None:
     """An id like '²' (a digit to str.isdigit, not to int) does not kill the follower."""
     await _submitted(run, backend)
     backend.emit_raw("call-1", 'event: progress\nid: \u00b2\ndata: {"message": "x", "fraction": null}\n\n')
@@ -402,7 +400,7 @@ async def test_event_id_that_is_not_an_ascii_number_is_ignored(run: Run, backend
 
 @pytest.mark.asyncio
 async def test_no_answer_before_the_deadline_fails_the_request_and_cancels_it(
-    tmp_path: Path, backend: FakeDecisionBackend, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, backend: FakeTaskApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Watchdog: past the deadline and its margin with no result, the request fails (timeout) and is deleted."""
     monkeypatch.setattr(delegation_mod, "_WATCHDOG_MARGIN_S", 0.0)
@@ -418,7 +416,7 @@ async def test_no_answer_before_the_deadline_fails_the_request_and_cancels_it(
 
 
 @pytest.mark.asyncio
-async def test_never_stale_sends_no_deadline(tmp_path: Path, backend: FakeDecisionBackend) -> None:
+async def test_never_stale_sends_no_deadline(tmp_path: Path, backend: FakeTaskApi) -> None:
     """DELEGATE_STALE_AFTER_S=0: no deadline for the backend, no watchdog."""
     current = Run(tmp_path / "timers.sqlite3", backend)
     current.client.stale_after_s = 0
@@ -430,7 +428,7 @@ async def test_never_stale_sends_no_deadline(tmp_path: Path, backend: FakeDecisi
 
 @pytest.mark.asyncio
 async def test_request_gone_stale_during_an_app_restart_is_closed_not_followed(
-    tmp_path: Path, backend: FakeDecisionBackend
+    tmp_path: Path, backend: FakeTaskApi
 ) -> None:
     """Asked 10 min before the next start (limit 5): closed as cancelled (stale), DELETE sent, nothing announced."""
     path = tmp_path / "timers.sqlite3"
@@ -447,7 +445,7 @@ async def test_request_gone_stale_during_an_app_restart_is_closed_not_followed(
     second.client.close()
 
 
-def test_store_with_an_unknown_schema_version_is_refused(tmp_path: Path, backend: FakeDecisionBackend) -> None:
+def test_store_with_an_unknown_schema_version_is_refused(tmp_path: Path, backend: FakeTaskApi) -> None:
     """A store written by another version of the table is not used (the app then falls back to memory)."""
     path = tmp_path / "timers.sqlite3"
     Run(path, backend).client.close()

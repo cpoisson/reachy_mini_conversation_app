@@ -212,6 +212,13 @@ def _env_non_negative(name: str, default: float) -> float:
         return default
 
 
+def _env_announcer_enabled() -> bool:
+    """Read ANNOUNCER_ENABLED, else ANNOUNCEMENT_DISPATCHER_ENABLED, its deprecated name."""
+    if os.getenv("ANNOUNCER_ENABLED") is None and os.getenv("ANNOUNCEMENT_DISPATCHER_ENABLED") is not None:
+        return _env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=False)
+    return _env_flag("ANNOUNCER_ENABLED", default=False)
+
+
 APP_TIMEOUT_MINUTES_ENV = "REACHY_MINI_APP_TIMEOUT_MINUTES"
 DEFAULT_APP_TIMEOUT_MINUTES = 1440.0
 
@@ -416,7 +423,7 @@ class Config:
     LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
     GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     GESTURES_LEVEL = _env_gestures_level()
-    ANNOUNCEMENT_DISPATCHER_ENABLED = _env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=False)
+    ANNOUNCER_ENABLED = _env_announcer_enabled()
     ANNOUNCEMENT_QUIET_GAP_MS = _env_non_negative("ANNOUNCEMENT_QUIET_GAP_MS", DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS)
     ANNOUNCEMENT_CONVERSATION_GAP_MS = _env_non_negative(
         "ANNOUNCEMENT_CONVERSATION_GAP_MS", DEFAULT_ANNOUNCEMENT_CONVERSATION_GAP_MS
@@ -542,7 +549,7 @@ def tasks_config_path() -> Path | None:
 
 def delegation_enabled() -> bool:
     """Whether delegate and answer_task are offered: task backends were loaded (tasks.toml or a task-API URL)."""
-    return config.TASK_BACKENDS_LOADED and config.ANNOUNCEMENT_DISPATCHER_ENABLED
+    return config.TASK_BACKENDS_LOADED and config.ANNOUNCER_ENABLED
 
 
 def refresh_runtime_config_from_env() -> None:
@@ -565,7 +572,7 @@ def refresh_runtime_config_from_env() -> None:
     config.LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
     config.GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     config.GESTURES_LEVEL = _env_gestures_level()
-    config.ANNOUNCEMENT_DISPATCHER_ENABLED = _env_flag("ANNOUNCEMENT_DISPATCHER_ENABLED", default=False)
+    config.ANNOUNCER_ENABLED = _env_announcer_enabled()
     config.ANNOUNCEMENT_QUIET_GAP_MS = _env_non_negative(
         "ANNOUNCEMENT_QUIET_GAP_MS", DEFAULT_ANNOUNCEMENT_QUIET_GAP_MS
     )
