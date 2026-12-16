@@ -49,4 +49,6 @@ uv run scripts/delegate_bench.py --out bench-results          # writes bench-res
 uv run scripts/delegate_bench.py --rescore bench-results/delegate-choice-<run>
 ```
 
-The proxy rate-limits new sessions, so the bench keeps one session and waits out a refusal.
+The proxy rate-limits new sessions, so the bench keeps one session and waits out a refusal. `--questions` swaps in
+another question set, and `--exclude-tool` (repeatable, short names) leaves tools out of both conditions to match a
+robot where they are unchecked.

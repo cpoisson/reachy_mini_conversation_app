@@ -48,8 +48,11 @@ RESPONSE_TIMEOUT_S = 45.0
 RESET_TIMEOUT_S = 10.0
 
 
-def session_configs(language: str) -> dict[Condition, dict[str, Any]]:
-    """Build the robot's session config for each condition, as the handler does when delegation is configured."""
+def session_configs(language: str, excluded: list[str] | None = None) -> dict[Condition, dict[str, Any]]:
+    """Build the robot's session config for each condition, as the handler does when delegation is configured.
+
+    ``excluded`` names tools (by short name) left out of every condition, as when they are unchecked in the app.
+    """
     config.ANNOUNCER_ENABLED = True
     config.TASK_BACKENDS_LOADED = True  # offers delegate and answer_task; no backend is built
     config.REALTIME_TRANSCRIPTION_LANGUAGE = language
@@ -59,11 +62,12 @@ def session_configs(language: str) -> dict[Condition, dict[str, Any]]:
         reachy_mini=None, movement_manager=None, tasks=TaskManager(timers=TimerScheduler(":memory:", bus))
     )
     handler = HuggingFaceRealtimeHandler(deps, events=bus)
-    specs = get_tool_specs(deps=deps)
-    search = [spec["name"] for spec in specs if short_tool_name(spec["name"]) == SEARCH_TOOL]
+    names = [spec["name"] for spec in get_tool_specs(deps=deps)]
+    unchecked = [name for name in names if short_tool_name(name) in (excluded or [])]
+    search = [name for name in names if short_tool_name(name) == SEARCH_TOOL]
     tool_lists: dict[Condition, list[ToolSpec]] = {
-        "with_search": specs,
-        "no_search": get_tool_specs(exclusion_list=search, deps=deps),
+        "with_search": get_tool_specs(exclusion_list=unchecked, deps=deps),
+        "no_search": get_tool_specs(exclusion_list=unchecked + search, deps=deps),
     }
     return {condition: dict(handler._get_session_config(tools)) for condition, tools in tool_lists.items()}
 
@@ -188,7 +192,7 @@ async def ask(connection: AsyncRealtimeConnection, question: Question, probe: Pr
 
 async def run(args: argparse.Namespace, questions: list[Question], out_dir: Path) -> list[Probe]:
     """Ask every question ``--reps`` times under each condition, in one session reopened only if it drops."""
-    sessions = session_configs(args.language)
+    sessions = session_configs(args.language, args.exclude_tools)
     token = (config.HF_TOKEN or "").strip() or get_token()
     jobs = [
         Probe(question.id, condition, repetition)
@@ -263,6 +267,13 @@ def main() -> None:
     )
     parser.add_argument("--only", action="append", help="question id to ask; repeat for several (default: all)")
     parser.add_argument("--language", default="fr", help="session language, as set in the app (fr, en, auto...)")
+    parser.add_argument(
+        "--exclude-tool",
+        dest="exclude_tools",
+        action="append",
+        default=[],
+        help="tool (short name) to leave out of every condition, as when unchecked in the app; repeat for several",
+    )
     parser.add_argument("--rescore", type=Path, help="rebuild the report of this run directory without asking")
     args = parser.parse_args()
     args.conditions = args.conditions or list(CONDITIONS)
@@ -285,7 +296,8 @@ def main() -> None:
     probes.sort(key=lambda probe: (order.get(probe.question_id, len(order)), probe.condition, probe.repetition))
     header = (
         f"# Delegate choice bench\n\n{len(questions)} questions, conditions {', '.join(sorted({p.condition for p in probes}))}, "
-        f"{len(probes)} runs, language `{args.language}`, questions `{args.questions.name}`. "
+        f"{len(probes)} runs, language `{args.language}`, questions `{args.questions.name}`"
+        f"{', tools left out: ' + ', '.join(args.exclude_tools) if args.exclude_tools else ''}. "
         "Strict: exactly the expected tools (and delegate kind / replaces when labelled). "
         "Lenient: an acceptable alternative. Expressive tools (play_emotion, move_head) ignored."
     )
