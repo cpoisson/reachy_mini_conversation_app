@@ -32,6 +32,8 @@ _ENGLISH_WORDS = frozenset(
 )
 # A task opening on one of these leans on the conversation it was asked in.
 _DANGLING_OPENERS = frozenset("ça ca cela ceci it that this them".split())
+_CALL_MARKUP = "<call:"  # a tool call the server spoke instead of parsing
+_ARGUMENT_MARKUP = "<|"
 
 
 @dataclass(frozen=True)
@@ -67,7 +69,7 @@ class ToolCall:
 
 @dataclass
 class Probe:
-    """What the talker did with one question, in one session."""
+    """What the talker did with one question, asked once."""
 
     question_id: str
     condition: Condition
@@ -77,6 +79,13 @@ class Probe:
     first_call_s: float | None = None  # from response.create to the first function call item
     response_done_s: float | None = None
     error: str | None = None
+
+    @property
+    def malformed(self) -> bool:
+        """Whether a tool call came out as spoken text or with the model's call markup left in its arguments."""
+        return _CALL_MARKUP in self.transcript or any(
+            _ARGUMENT_MARKUP in json.dumps(call.arguments, ensure_ascii=False) for call in self.calls
+        )
 
 
 @dataclass(frozen=True)
@@ -214,12 +223,18 @@ def render_report(questions: list[Question], verdicts: list[Verdict], header: st
     conditions = [condition for condition in CONDITIONS if any(v.probe.condition == condition for v in verdicts)]
     lines = [header, ""]
 
-    lines += ["## Totals", "", "| condition | runs | strict pass | lenient pass | errors |", "|---|---|---|---|---|"]
+    lines += [
+        "## Totals",
+        "",
+        "| condition | runs | strict pass | lenient pass | malformed calls | errors |",
+        "|---|---|---|---|---|---|",
+    ]
     for condition in conditions:
         runs = [v for v in verdicts if v.probe.condition == condition]
         lines.append(
             f"| {condition} | {len(runs)} | {_rate(sum(v.strict for v in runs), len(runs))} | "
-            f"{_rate(sum(v.lenient for v in runs), len(runs))} | {sum(v.probe.error is not None for v in runs)} |"
+            f"{_rate(sum(v.lenient for v in runs), len(runs))} | {sum(v.probe.malformed for v in runs)} | "
+            f"{sum(v.probe.error is not None for v in runs)} |"
         )
 
     categories = sorted({question.category for question in questions})
@@ -319,7 +334,7 @@ def render_report(questions: list[Question], verdicts: list[Verdict], header: st
         calls = "; ".join(f"{c.name}({json.dumps(c.arguments, ensure_ascii=False)})" for c in v.probe.calls) or "-"
         lines.append(
             f"- **{question.id}** [{v.probe.condition} #{v.probe.repetition}] « {question.text} » → {v.chosen}"
-            f"{' (lenient ok)' if v.lenient else ''}: {calls}"
+            f"{' (lenient ok)' if v.lenient else ''}{' (malformed)' if v.probe.malformed else ''}: {calls}"
             + (f" — said: « {v.probe.transcript.strip()} »" if v.probe.transcript.strip() else "")
             + (f" — error: {v.probe.error}" if v.probe.error else "")
         )

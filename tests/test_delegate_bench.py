@@ -115,3 +115,12 @@ def test_report_lists_failures_with_arguments() -> None:
         [question], [score(question, _probe(ToolCall("get_time", {"timezone": "Europe/Paris"})))], "# t"
     )
     assert "get_time" in report and "Europe/Paris" in report
+
+
+def test_call_markup_marks_the_probe_malformed() -> None:
+    """A call spoken as text, or with markup left in its arguments, is flagged."""
+    assert Probe("q", "with_search", 1, transcript="Je regarde. <call:search_web{query:x}>").malformed
+    assert Probe(
+        "q", "with_search", 1, calls=[ToolCall("delegate", {"kind": "research", 'x<|"|>,task': "t"})]
+    ).malformed
+    assert not _probe(ToolCall("delegate", {"task": "t"})).malformed
