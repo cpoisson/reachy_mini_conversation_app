@@ -35,3 +35,18 @@ uv sync --group dev
 uv run reachy-mini-conversation-app        # needs the Reachy Mini daemon running
 uv run pytest tests/ -v                    # no robot needed
 ```
+
+## Delegate choice bench
+
+`scripts/delegate_bench.py` measures how reliably the talker picks `delegate` (and its `kind`) against local tools,
+`search_web` and plain answers, over the labelled questions in `scripts/delegate_bench_questions.json`. It opens a
+realtime session through the Hugging Face session proxy with the robot's instructions and tool list, asks each
+question on an emptied conversation, and records the first response's tool calls without running them. Each question
+is asked `--reps` times with and without `search_web`.
+
+```bash
+uv run scripts/delegate_bench.py --out bench-results          # writes bench-results/delegate-choice-*/report.md
+uv run scripts/delegate_bench.py --rescore bench-results/delegate-choice-<run>
+```
+
+The proxy rate-limits new sessions, so the bench keeps one session and waits out a refusal.

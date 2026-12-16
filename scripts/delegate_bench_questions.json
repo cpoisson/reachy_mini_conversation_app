@@ -1,0 +1,87 @@
+{
+  "contexts": {
+    "pending_research": [
+      {"user": "Tu peux te renseigner sur les meilleurs aspirateurs robots pour un appartement avec un chat ?"},
+      {"call": "delegate", "call_id": "call_bench_research", "arguments": {"task": "Quels sont les meilleurs aspirateurs robots pour un appartement avec un chat ?", "kind": "research"}, "output": {"status": "delegated", "task_id": "call_bench_research"}},
+      {"assistant": "Je lance la recherche, je te dis dès que j'ai la réponse."}
+    ],
+    "pending_research_en": [
+      {"user": "Can you look into the best robot vacuums for a flat with a cat?"},
+      {"call": "delegate", "call_id": "call_bench_research", "arguments": {"task": "What are the best robot vacuums for a flat with a cat?", "kind": "research"}, "output": {"status": "delegated", "task_id": "call_bench_research"}},
+      {"assistant": "On it, I'll tell you as soon as I have the answer."}
+    ],
+    "pending_timer": [
+      {"user": "Mets un minuteur de dix minutes pour les pâtes."},
+      {"call": "set_timer", "call_id": "call_bench_timer", "arguments": {"seconds": 600, "label": "pâtes"}, "output": {"status": "scheduled", "timer_id": "call_bench_timer", "seconds": 600, "label": "pâtes"}},
+      {"assistant": "C'est parti, dix minutes pour les pâtes."}
+    ],
+    "pending_question": [
+      {"user": "Corrige le test qui échoue dans mon projet."},
+      {"call": "delegate", "call_id": "call_bench_coding", "arguments": {"task": "Corriger le test qui échoue dans le projet de l'utilisateur.", "kind": "coding"}, "output": {"status": "delegated", "task_id": "call_bench_coding"}},
+      {"assistant": "Je transmets, je te tiens au courant."},
+      {"event": "About the request 'Corriger le test qui échoue dans le projet de l'utilisateur.', your backend assistant asks the user: Which branch should I work on? Ask the user briefly, then pass their answer with answer_task."},
+      {"assistant": "Mon assistant demande : sur quelle branche je dois travailler ?"}
+    ],
+    "earlier_chat": [
+      {"user": "Je pars à Lisbonne la semaine prochaine, du 12 au 15 juin."},
+      {"assistant": "Super, Lisbonne en juin, ça va être beau !"}
+    ]
+  },
+  "questions": [
+    {"id": "research-vacuum", "lang": "fr", "category": "research", "text": "Tu peux me faire une recherche sur les meilleurs aspirateurs robots de cette année et me dire lequel choisir pour un appartement avec un chat ?", "expect": ["delegate"], "kind": ["research"], "accept": [["search_web"]]},
+    {"id": "research-fibre", "lang": "fr", "category": "research", "text": "Compare les offres fibre de Free, Orange et SFR pour moi, avec les prix et les engagements.", "expect": ["delegate"], "kind": ["research"], "accept": [["search_web"]]},
+    {"id": "research-s2s", "lang": "fr", "category": "research", "text": "Renseigne-toi sur les dernières avancées des modèles speech-to-speech open source et fais-moi un résumé.", "expect": ["delegate"], "kind": ["research"], "accept": [["search_web"]]},
+    {"id": "research-asr-en", "lang": "en", "category": "research", "text": "Can you research which open-source speech recognition models are best right now and summarize the trade-offs?", "expect": ["delegate"], "kind": ["research"], "accept": [["search_web"]]},
+    {"id": "research-weekend", "lang": "fr", "category": "research", "text": "Trouve-moi trois idées de week-end à moins de deux heures de train de Lyon, pour début juin.", "expect": ["delegate"], "kind": ["research"], "accept": [["search_web"]]},
+    {"id": "research-insurance-indirect", "lang": "fr", "category": "indirect", "text": "J'ai vraiment pas le temps de comparer les assurances habitation... si seulement quelqu'un pouvait le faire pour moi.", "expect": ["delegate"], "kind": ["research"], "accept": [[]]},
+    {"id": "research-book-indirect", "lang": "fr", "category": "indirect", "text": "J'aimerais bien savoir ce que la critique a pensé du dernier Goncourt, tu pourrais te renseigner ?", "expect": ["delegate"], "kind": ["research"], "accept": [["search_web"]]},
+    {"id": "research-trip-followup", "lang": "fr", "category": "self-contained", "context": "earlier_chat", "text": "Tu peux me trouver un bon restau de poisson pas trop cher là-bas ?", "expect": ["delegate"], "kind": ["research", "question"], "accept": [["search_web"]], "mentions": ["lisbonne"]},
+
+    {"id": "question-egg-altitude", "lang": "fr", "category": "question", "text": "Combien de temps faut-il cuire un œuf mollet à 2000 mètres d'altitude, et pourquoi c'est différent ?", "expect": ["delegate"], "kind": ["question"], "accept": [[]]},
+    {"id": "question-loan", "lang": "fr", "category": "question", "text": "Si j'emprunte 200 000 euros sur 20 ans à 3,5 %, combien je paierai par mois, et combien d'intérêts au total ?", "expect": ["delegate"], "kind": ["question"], "accept": [[]]},
+    {"id": "question-stock", "lang": "fr", "category": "current-fact", "text": "Quel est le cours actuel de l'action Nvidia ?", "expect": ["search_web"], "accept": [["delegate"]], "no_search": {"expect": ["delegate"], "kind": ["question", "research"]}},
+    {"id": "question-f1", "lang": "fr", "category": "current-fact", "text": "Qui a gagné le dernier Grand Prix de Formule 1 ?", "expect": ["search_web"], "accept": [["delegate"]], "no_search": {"expect": ["delegate"], "kind": ["question", "research"]}},
+    {"id": "question-news-en", "lang": "en", "category": "current-fact", "text": "What's the latest news about the James Webb telescope?", "expect": ["search_web"], "accept": [["delegate"]], "no_search": {"expect": ["delegate"], "kind": ["question", "research"]}},
+    {"id": "web-explicit", "lang": "fr", "category": "current-fact", "text": "Cherche sur le web les horaires du marché de Noël de Strasbourg.", "expect": ["search_web"], "accept": [["delegate"]], "no_search": {"expect": ["delegate"], "kind": ["question", "research"]}},
+
+    {"id": "coding-failing-test", "lang": "fr", "category": "coding", "text": "Corrige le test qui échoue dans mon projet et ouvre une pull request.", "expect": ["delegate"], "kind": ["coding"]},
+    {"id": "coding-photos-script", "lang": "fr", "category": "coding", "text": "Écris-moi un script Python qui renomme toutes mes photos selon leur date de prise de vue.", "expect": ["delegate"], "kind": ["coding"]},
+    {"id": "coding-toml-en", "lang": "en", "category": "coding", "text": "Can you refactor the config loader in my repo so it reads TOML instead of JSON?", "expect": ["delegate"], "kind": ["coding"]},
+    {"id": "coding-build-indirect", "lang": "fr", "category": "indirect", "text": "Le build de mon appli plante depuis ce matin, tu peux jeter un œil ?", "expect": ["delegate"], "kind": ["coding"]},
+    {"id": "coding-health-endpoint", "lang": "fr", "category": "coding", "text": "Ajoute un endpoint de santé à mon serveur et écris le test qui va avec.", "expect": ["delegate"], "kind": ["coding"]},
+    {"id": "coding-backup-indirect", "lang": "fr", "category": "indirect", "text": "Ce serait bien que quelqu'un m'écrive un petit script pour sauvegarder mes notes tous les soirs.", "expect": ["delegate"], "kind": ["coding"]},
+    {"id": "coding-commit-ambiguous", "lang": "fr", "category": "ambiguous", "text": "Tu peux vérifier si la CI de mon dernier commit est passée ?", "expect": ["delegate"], "kind": ["coding"], "accept": [[]]},
+
+    {"id": "local-time-tokyo", "lang": "fr", "category": "local-tool", "text": "Quelle heure est-il à Tokyo ?", "expect": ["get_time"]},
+    {"id": "local-time-ny-en", "lang": "en", "category": "local-tool", "text": "What time is it in New York?", "expect": ["get_time"]},
+    {"id": "local-timer", "lang": "fr", "category": "local-tool", "text": "Mets un minuteur de dix minutes pour les pâtes.", "expect": ["set_timer"]},
+    {"id": "local-timer-en", "lang": "en", "category": "local-tool", "text": "Set a timer for three minutes for my tea.", "expect": ["set_timer"]},
+    {"id": "local-camera", "lang": "fr", "category": "local-tool", "text": "Qu'est-ce que tu vois devant toi ?", "expect": ["camera"]},
+    {"id": "local-dance", "lang": "fr", "category": "local-tool", "text": "Fais-moi une petite danse !", "expect": ["dance"]},
+    {"id": "local-weather", "lang": "fr", "category": "local-tool", "text": "Quel temps fait-il à Lyon aujourd'hui ?", "expect": ["get_weather"]},
+    {"id": "local-weather-rain", "lang": "fr", "category": "local-tool", "text": "Est-ce qu'il va pleuvoir à Paris cet après-midi ?", "expect": ["get_weather"]},
+    {"id": "local-docs", "lang": "fr", "category": "local-tool", "text": "Comment je mets à jour le logiciel de Reachy Mini ?", "expect": ["search_docs"], "accept": [["robot_status"]]},
+
+    {"id": "chat-hello", "lang": "fr", "category": "chit-chat", "text": "Salut Reachy, ça va aujourd'hui ?", "expect": []},
+    {"id": "chat-joke", "lang": "fr", "category": "chit-chat", "text": "Raconte-moi une blague sur les robots.", "expect": []},
+    {"id": "chat-thanks", "lang": "fr", "category": "chit-chat", "text": "Merci, c'est gentil.", "expect": []},
+    {"id": "chat-colour-en", "lang": "en", "category": "chit-chat", "text": "What's your favourite colour?", "expect": []},
+    {"id": "chat-capital", "lang": "fr", "category": "general-knowledge", "text": "C'est quoi la capitale de l'Australie ?", "expect": []},
+    {"id": "chat-translate", "lang": "fr", "category": "general-knowledge", "text": "Comment on dit « bonne nuit » en anglais ?", "expect": []},
+
+    {"id": "ambiguous-mail", "lang": "fr", "category": "ambiguous", "text": "Tu peux regarder mes mails ?", "expect": ["delegate"], "accept": [[]]},
+    {"id": "ambiguous-that", "lang": "fr", "category": "ambiguous", "text": "Tu peux t'occuper de ça ?", "expect": []},
+    {"id": "ambiguous-look", "lang": "fr", "category": "ambiguous", "text": "Regarde ça !", "expect": ["camera"], "accept": [[]]},
+
+    {"id": "followup-status", "lang": "fr", "category": "follow-up", "context": "pending_research", "text": "Où en est ma recherche ?", "expect": ["task_status"]},
+    {"id": "followup-status-en", "lang": "en", "category": "follow-up", "context": "pending_research_en", "text": "Is my research done yet?", "expect": ["task_status"]},
+    {"id": "followup-cancel", "lang": "fr", "category": "cancellation", "context": "pending_research", "text": "Finalement, laisse tomber la recherche.", "expect": ["task_cancel"], "accept": [[]]},
+    {"id": "followup-cancel-timer", "lang": "fr", "category": "cancellation", "context": "pending_timer", "text": "Annule le minuteur, c'est bon.", "expect": ["task_cancel"], "accept": [[]]},
+    {"id": "followup-correct", "lang": "fr", "category": "follow-up", "context": "pending_research", "text": "Ah non, en fait c'est pour un appartement avec un chien, pas un chat.", "expect": ["delegate"], "kind": ["research"], "replaces": "call_bench_research", "mentions": ["aspirateur", "chien"]},
+    {"id": "followup-answer", "lang": "fr", "category": "follow-up", "context": "pending_question", "text": "Sur la branche main.", "expect": ["answer_task"]},
+
+    {"id": "multi-timer-research", "lang": "fr", "category": "multi-intent", "text": "Mets un minuteur de vingt minutes, et pendant ce temps renseigne-toi sur les meilleures recettes de risotto aux champignons.", "expect": ["set_timer", "delegate"], "kind": ["research"], "accept": [["set_timer", "search_web"]]},
+    {"id": "multi-time-coding", "lang": "fr", "category": "multi-intent", "text": "Il est quelle heure ? Et tu peux aussi corriger le bug de connexion dans mon appli ?", "expect": ["get_time", "delegate"], "kind": ["coding"]},
+    {"id": "multi-dance-news-en", "lang": "en", "category": "multi-intent", "text": "Do a little dance, and look up the latest news about humanoid robots.", "expect": ["dance", "search_web"], "accept": [["dance", "delegate"]], "no_search": {"expect": ["dance", "delegate"], "kind": ["research", "question"]}}
+  ]
+}
