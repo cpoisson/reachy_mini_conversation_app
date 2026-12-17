@@ -170,10 +170,10 @@ In the web UI's Settings view, the Connection section lets you choose either the
 
 ### Task backends
 
-With `ANNOUNCER_ENABLED` on (formerly `ANNOUNCEMENT_DISPATCHER_ENABLED`, still read), tools that start a task (`set_timer`, `delegate`) hand it to the app's task manager, which creates the task and picks the backend that runs it. Timers run on the app's timer scheduler. Where a delegated request goes is set by `tasks.toml` in the app's settings directory, read at startup. Each `[[backends]]` entry has a `name` and a `type`: `local` answers with a fixed reply, `openai` asks an OpenAI-compatible chat completions endpoint for a short spoken answer (markdown, links and code stripped, at most three sentences), and `task-api` posts the request to a service speaking the task API and follows its events. A request goes to the first rule whose `kind` matches the one the model gave or whose `keywords` appear in its text, else to `default`. A correction goes where the request it corrects went. Tokens are read from the environment variable named by `token_env`, never from the file.
+With `ANNOUNCER_ENABLED` on (formerly `ANNOUNCEMENT_DISPATCHER_ENABLED`, still read), tools that start a task (`set_timer`, `delegate`) hand it to the app's task manager, which creates the task and picks the backend that runs it. Timers run on the app's timer scheduler. Where a delegated request goes is set by `tasks.toml` in the app's settings directory, read at startup. Each `[[backends]]` entry has a `name` and a `type`: `local` answers with a fixed reply, `openai` asks an OpenAI-compatible chat completions endpoint for a short spoken answer (markdown, links and code stripped, at most three sentences), and `task-api` posts the request to a service speaking the task API and follows its events. A request goes to the first rule whose `kind` matches the one the model gave or whose `keywords` appear in its text, else to `default`. A correction goes where the request it corrects went. A rule or `default` may list the `capabilities` of its route, a few words each: the model is told them in `delegate`'s description, so it delegates what they cover and says plainly when nothing can do a request. Tokens are read from the environment variable named by `token_env`, never from the file.
 
 ```toml
-default = { backend = "gateway" }
+default = { backend = "gateway", capabilities = ["search the web and sum up what it finds"] }
 
 [[backends]]
 name = "gateway"
@@ -200,6 +200,7 @@ kind = "coding"               # question, research, coding or other
 backend = "gateway"
 profile = "coding"
 repo = "<repository>"         # optional: one of the profile's allowed repositories
+capabilities = ["work on code in the user's repositories"]
 
 [[rules]]
 keywords = ["weather", "météo"]   # whole words, any case

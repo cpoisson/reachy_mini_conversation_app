@@ -12,7 +12,13 @@ logger = logging.getLogger(__name__)
 _MAX_SECONDS = 3600
 _REPLACES_HINT = (
     " To change a timer already set ('make it 5 minutes instead'), call set_timer again with the new duration "
-    "and `replaces` set to that timer's timer_id or label: the old timer is dropped and will not ring."
+    "and `replaces` set to that timer's timer_id or label: the old timer is dropped and will not ring. "
+    "To stop a timer, use task_cancel."
+)
+# Asked to wake them at 7, the model set day-long timers and said it was done.
+_NOT_AN_ALARM = (
+    " It is not an alarm clock: it cannot ring at a time of day nor after more than an hour. Asked for that, tell "
+    "the user plainly that you can't, and don't say it is set."
 )
 _REPLACES_PROPERTY = {
     "type": "string",
@@ -45,10 +51,10 @@ class SetTimer(Tool):
     long_running = True
 
     def spec(self, deps: ToolDependencies | None = None) -> ToolSpec:
-        """Offer ``replaces`` only when the app's scheduler keeps timers (announcer on)."""
+        """Offer ``replaces``, and say it is no alarm clock, only when the app's scheduler keeps timers (announcer on)."""
         spec = super().spec(deps)
         if deps is not None and deps.tasks is not None and deps.tasks.timers is not None:
-            spec["description"] += _REPLACES_HINT
+            spec["description"] += _REPLACES_HINT + _NOT_AN_ALARM
             spec["parameters"] = {
                 **self.parameters_schema,
                 "properties": {**self.parameters_schema["properties"], "replaces": _REPLACES_PROPERTY},

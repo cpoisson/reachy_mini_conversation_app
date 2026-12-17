@@ -51,4 +51,5 @@ uv run scripts/delegate_bench.py --rescore bench-results/delegate-choice-<run>
 
 The proxy rate-limits new sessions, so the bench keeps one session and waits out a refusal. `--questions` swaps in
 another question set, and `--exclude-tool` (repeatable, short names) leaves tools out of both conditions to match a
-robot where they are unchecked.
+robot where they are unchecked. `--tasks-config` reads a `tasks.toml` so that `delegate` lists its route
+capabilities as on the robot; no backend is contacted.

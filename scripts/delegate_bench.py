@@ -10,6 +10,7 @@ import json
 import time
 import asyncio
 import logging
+import tomllib
 import argparse
 from typing import Any
 from pathlib import Path
@@ -39,6 +40,7 @@ from reachy_mini_conversation_app.delegate_bench import (
 )
 from reachy_mini_conversation_app.tools.core_tools import ToolSpec, ToolDependencies, get_tool_specs
 from reachy_mini_conversation_app.huggingface_realtime import BACKGROUND_EVENT_MARKER, HuggingFaceRealtimeHandler
+from reachy_mini_conversation_app.tasks.backends.config import parse_tasks_config
 from reachy_mini_conversation_app.tasks.backends.timers import TimerScheduler
 
 
@@ -48,18 +50,24 @@ RESPONSE_TIMEOUT_S = 45.0
 RESET_TIMEOUT_S = 10.0
 
 
-def session_configs(language: str, excluded: list[str] | None = None) -> dict[Condition, dict[str, Any]]:
+def session_configs(
+    language: str, excluded: list[str] | None = None, tasks_config: Path | None = None
+) -> dict[Condition, dict[str, Any]]:
     """Build the robot's session config for each condition, as the handler does when delegation is configured.
 
     ``excluded`` names tools (by short name) left out of every condition, as when they are unchecked in the app.
+    ``tasks_config`` is a ``tasks.toml`` whose route capabilities the delegate tool describes; no backend is built.
     """
     config.ANNOUNCER_ENABLED = True
     config.TASK_BACKENDS_LOADED = True  # offers delegate and answer_task; no backend is built
     config.REALTIME_TRANSCRIPTION_LANGUAGE = language
     bus = EventBus()
     # The timer scheduler only shapes set_timer's spec (it offers `replaces`); it is never started.
+    routes = parse_tasks_config(tomllib.loads(tasks_config.read_text(encoding="utf-8"))) if tasks_config else None
     deps = ToolDependencies(
-        reachy_mini=None, movement_manager=None, tasks=TaskManager(timers=TimerScheduler(":memory:", bus))
+        reachy_mini=None,
+        movement_manager=None,
+        tasks=TaskManager(timers=TimerScheduler(":memory:", bus), config=routes),
     )
     handler = HuggingFaceRealtimeHandler(deps, events=bus)
     names = [spec["name"] for spec in get_tool_specs(deps=deps)]
@@ -192,7 +200,7 @@ async def ask(connection: AsyncRealtimeConnection, question: Question, probe: Pr
 
 async def run(args: argparse.Namespace, questions: list[Question], out_dir: Path) -> list[Probe]:
     """Ask every question ``--reps`` times under each condition, in one session reopened only if it drops."""
-    sessions = session_configs(args.language, args.exclude_tools)
+    sessions = session_configs(args.language, args.exclude_tools, args.tasks_config)
     token = (config.HF_TOKEN or "").strip() or get_token()
     jobs = [
         Probe(question.id, condition, repetition)
@@ -274,6 +282,11 @@ def main() -> None:
         default=[],
         help="tool (short name) to leave out of every condition, as when unchecked in the app; repeat for several",
     )
+    parser.add_argument(
+        "--tasks-config",
+        type=Path,
+        help="tasks.toml whose route capabilities the delegate tool lists, as on the robot",
+    )
     parser.add_argument("--rescore", type=Path, help="rebuild the report of this run directory without asking")
     args = parser.parse_args()
     args.conditions = args.conditions or list(CONDITIONS)
@@ -297,7 +310,8 @@ def main() -> None:
     header = (
         f"# Delegate choice bench\n\n{len(questions)} questions, conditions {', '.join(sorted({p.condition for p in probes}))}, "
         f"{len(probes)} runs, language `{args.language}`, questions `{args.questions.name}`"
-        f"{', tools left out: ' + ', '.join(args.exclude_tools) if args.exclude_tools else ''}. "
+        f"{', tools left out: ' + ', '.join(args.exclude_tools) if args.exclude_tools else ''}"
+        f"{', tasks config `' + args.tasks_config.name + '`' if args.tasks_config else ''}. "
         "Strict: exactly the expected tools (and delegate kind / replaces when labelled). "
         "Lenient: an acceptable alternative. Expressive tools (play_emotion, move_head) ignored."
     )
