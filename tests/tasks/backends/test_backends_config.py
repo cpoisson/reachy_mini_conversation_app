@@ -96,12 +96,26 @@ def test_example_parses_into_backends_rules_and_default(monkeypatch: pytest.Monk
         (_LOCAL + '[[rule]]\nbackend = "a"\nkind = "coding"', "unknown key.*rule"),
         ('[[backends]]\nname = "a"\ntype = "task-api"\nurl = "http://x"\ntoken = "secret"', "unknown key.*token"),
         ('default = { backend = "a", kind = "coding" }\n' + _LOCAL, "default: unknown key.*kind"),
+        (_LOCAL + '[[rules]]\nbackend = "a"\nkind = "coding"\ncapabilities = "code"', "capabilities must be"),
+        ('default = { backend = "a", capabilities = [""] }\n' + _LOCAL, "capabilities must be"),
     ],
 )
 def test_invalid_config_is_refused_with_the_reason(text: str, message: str) -> None:
     """A mistake in the file names what is wrong instead of sending requests somewhere unexpected."""
     with pytest.raises(TasksConfigError, match=message):
         parse(text)
+
+
+def test_route_capabilities_are_gathered_default_first_and_once() -> None:
+    """Each route says what it can do; the talker is told the whole list, without repeats."""
+    tasks_config = parse(
+        'default = { backend = "a", capabilities = ["research the web", "check the home machines"] }\n'
+        + _LOCAL
+        + '[[rules]]\nbackend = "a"\nkind = "coding"\ncapabilities = [" work on code ", "research the web"]\n'
+    )
+    assert tasks_config.rules[0].capabilities == ("work on code", "research the web")
+    assert tasks_config.capabilities == ("research the web", "check the home machines", "work on code")
+    assert parse(_LOCAL).capabilities == ()
 
 
 def test_a_single_backend_is_the_default() -> None:

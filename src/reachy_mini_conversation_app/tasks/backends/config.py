@@ -3,7 +3,8 @@
 ``tasks.toml`` sits in the app's settings directory and is read at startup. Each ``[[backends]]`` entry has a
 ``name`` and a ``type``: ``local`` (a fixed reply, answered in-process), ``openai`` (an OpenAI-compatible chat
 completions endpoint asked for a short spoken answer) or ``task-api`` (a remote service speaking the task API).
-``[[rules]]`` and ``default`` tell the task manager which backend takes a request. Without the file,
+``[[rules]]`` and ``default`` tell the task manager which backend takes a request; each may list the
+``capabilities`` of its route, which the talker is told. Without the file,
 ``TASK_API_URL`` (formerly ``DECISION_BACKEND_URL``) makes a single ``task-api`` backend.
 """
 
@@ -29,8 +30,8 @@ _BACKEND_KEYS = {
     "openai": {"name", "type", "url", "model", "token_env", "timeout_s"},
     "task-api": {"name", "type", "url", "token_env", "profile"},
 }
-_RULE_KEYS = {"backend", "profile", "kind", "keywords", "repo"}
-_DEFAULT_KEYS = {"backend", "profile", "repo"}
+_RULE_KEYS = {"backend", "profile", "kind", "keywords", "repo", "capabilities"}
+_DEFAULT_KEYS = {"backend", "profile", "repo", "capabilities"}
 
 
 class TasksConfigError(ValueError):
@@ -75,6 +76,7 @@ class Rule:
     """Send to ``backend`` a request of this ``kind`` or whose text holds one of ``keywords``.
 
     ``profile`` and ``repo`` (one of the profile's allowed repositories) are passed to a task-API backend.
+    ``capabilities`` say what the route can do, in a few words each; the talker is told them.
     """
 
     backend: str
@@ -82,6 +84,7 @@ class Rule:
     kind: str | None = None
     keywords: tuple[str, ...] = ()
     repo: str | None = None
+    capabilities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,12 @@ class TasksConfig:
     backends: dict[str, Backend]
     default: Rule
     rules: tuple[Rule, ...] = ()
+
+    @property
+    def capabilities(self) -> tuple[str, ...]:
+        """What the routes can do, the default's first, each said once; empty when none is declared."""
+        listed = [item for rule in (self.default, *self.rules) for item in rule.capabilities]
+        return tuple(dict.fromkeys(listed))
 
 
 def backend_type(backend: Backend) -> BackendType:
@@ -144,11 +153,11 @@ def parse_tasks_config(document: dict[str, Any]) -> TasksConfig:
         kind = _optional(table, "kind", where)
         if kind is not None and kind not in KINDS:
             raise TasksConfigError(f"{where}: kind must be one of {', '.join(KINDS)}")
-        keywords = table.get("keywords", [])
-        if not isinstance(keywords, list) or not all(isinstance(word, str) and word.strip() for word in keywords):
-            raise TasksConfigError(f"{where}: keywords must be a list of words")
-        words = tuple(word.strip() for word in keywords)
-        return Rule(name, _optional(table, "profile", where), kind, words, _optional(table, "repo", where))
+        words = _strings(table, "keywords", where, "a list of words")
+        capabilities = _strings(table, "capabilities", where, "a list of short phrases")
+        return Rule(
+            name, _optional(table, "profile", where), kind, words, _optional(table, "repo", where), capabilities
+        )
 
     raw_rules = document.get("rules", [])
     if not isinstance(raw_rules, list):
@@ -206,6 +215,13 @@ def _parse_backend(table: object, where: str) -> Backend:
     if kind == "task-api":
         return TaskApiBackend(name, url, token, _optional(table, "profile", where))
     raise TasksConfigError(f"{where}: type must be local, openai or task-api")
+
+
+def _strings(table: dict[str, Any], key: str, where: str, what: str) -> tuple[str, ...]:
+    values = table.get(key, [])
+    if not isinstance(values, list) or not all(isinstance(value, str) and value.strip() for value in values):
+        raise TasksConfigError(f"{where}: {key} must be {what}")
+    return tuple(value.strip() for value in values)
 
 
 def _required(table: dict[str, Any], key: str, where: str) -> str:
