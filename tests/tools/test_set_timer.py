@@ -75,7 +75,7 @@ async def test_set_timer_with_the_scheduler_returns_at_once_and_can_replace(monk
 
 
 def test_set_timer_offers_replaces_only_with_the_scheduler() -> None:
-    """Without the app's scheduler the model sees the baseline tool; with it, the replaces argument and its hint."""
+    """Without the app's scheduler the model sees the baseline tool; with it, replaces, its hint and the alarm caveat."""
     baseline = SetTimer().spec(_deps())
     deps = ToolDependencies(
         reachy_mini=MagicMock(),
@@ -88,4 +88,5 @@ def test_set_timer_offers_replaces_only_with_the_scheduler() -> None:
     assert baseline["description"] == SetTimer.description
     assert "replaces" in with_scheduler["parameters"]["properties"]
     assert "make it 5 minutes instead" in with_scheduler["description"]
+    assert "not an alarm clock" in with_scheduler["description"]
     assert "replaces" not in SetTimer.parameters_schema["properties"]
