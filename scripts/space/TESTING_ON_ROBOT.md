@@ -71,6 +71,9 @@ scp 'pollen@reachy-mini.local:.config/reachy_mini/reasoner_experiment/events-*.j
 
 Set `EVENT_TRACE_PATH` in the `.env` to write elsewhere.
 
+The trace also keeps what the user and the robot said (`conv.transcript`, final transcripts only), so a
+session can be read back after the robot reboots, when its journal is gone.
+
 ## UC1: a timer and when the robot speaks
 
 Run each step with the announcer on, then off. Note what you heard and keep the trace of each run.
