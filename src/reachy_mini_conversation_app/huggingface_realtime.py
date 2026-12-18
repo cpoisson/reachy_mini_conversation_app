@@ -1301,6 +1301,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._publish_playback(until)
             await asyncio.sleep(_PLAYBACK_WATCH_INTERVAL_S)
 
+    def _publish_transcript(
+        self, role: str, text: str, *, item_id: str | None = None, response_id: str | None = None
+    ) -> None:
+        """Publish conv.transcript with what was said, so a trace keeps the conversation and not only its timing."""
+        text = text.strip()
+        if not text:
+            return
+        payload: dict[str, Any] = {"role": role, "text": text}
+        if item_id is not None:
+            payload["item_id"] = item_id
+        if response_id is not None:
+            payload["response_id"] = response_id
+        self.events.publish("conv.transcript", "handler", payload)
+
     def _set_user_turn(self, state: str, response_id: str | None = None) -> None:
         """Publish conv.turn: open from speech start until a response answers it or it turns out empty."""
         is_open = state == "open"
@@ -1856,6 +1870,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
+                        self._publish_transcript("user", transcript, item_id=self._last_user_item_id)
                         if self._delegation is not None:
                             self._delegation.note_turn("user", transcript)
                         self._turn_had_reaction = False
@@ -1881,6 +1896,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             AdditionalOutputs({"role": "assistant", "content": event.transcript})
                         )
                         self._emit_transcript("assistant", event.transcript or "", True)
+                        self._publish_transcript("assistant", event.transcript or "", response_id=event.response_id)
                         if self._delegation is not None:
                             self._delegation.note_turn("assistant", event.transcript or "")
                         timers = self._timers

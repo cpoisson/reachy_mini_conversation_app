@@ -2145,6 +2145,30 @@ async def test_session_publishes_tool_calls_and_conversation_state(monkeypatch: 
 
 
 @pytest.mark.asyncio
+async def test_session_publishes_final_transcripts(monkeypatch: Any) -> None:
+    """What the user and the robot said goes on the bus, so a trace keeps it; empty transcripts do not."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="  "),
+            _FakeEvent(
+                "conversation.item.input_audio_transcription.completed", item_id="item-1", transcript=" Check my NAS. "
+            ),
+            _FakeEvent("response.output_audio_transcript.done", response_id="response-1", transcript="Let me check."),
+        ),
+    )
+    seen: list[Any] = []
+    handler.events.subscribe(seen.append)
+
+    await handler._run_realtime_session()
+
+    assert [e.payload for e in seen if e.kind == "conv.transcript"] == [
+        {"role": "user", "text": "Check my NAS.", "item_id": "item-1"},
+        {"role": "assistant", "text": "Let me check.", "response_id": "response-1"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_session_publishes_turn_and_failed_response_states(monkeypatch: Any) -> None:
     """A user turn opens on speech and closes when answered; an incomplete response is reported as failed."""
     handler = _session_handler(
